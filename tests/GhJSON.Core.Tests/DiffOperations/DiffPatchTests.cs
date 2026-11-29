@@ -386,7 +386,31 @@ namespace GhJSON.Core.Tests.DiffOperations
             Assert.Equal(apply1.Document.Components.Count, apply2.Document.Components.Count);
         }
 
-        // ---- Connection identity: paramName preferred, fallback to paramIndex ----
+        // ---- Connection identity: paramIndex authoritative (specification §4.4) ----
+
+        private static GhJsonComponent SourceComponent(int id, params string[] outputNames)
+        {
+            return new GhJsonComponent
+            {
+                Name = "Source" + id,
+                Id = id,
+                OutputSettings = outputNames
+                    .Select(n => new GhJsonParameterSettings { ParameterName = n })
+                    .ToList(),
+            };
+        }
+
+        private static GhJsonComponent SinkComponent(int id, params string[] inputNames)
+        {
+            return new GhJsonComponent
+            {
+                Name = "Sink" + id,
+                Id = id,
+                InputSettings = inputNames
+                    .Select(n => new GhJsonParameterSettings { ParameterName = n })
+                    .ToList(),
+            };
+        }
 
         [Fact]
         public void Diff_ConnectionByParamName_NoChangeWhenSame()
@@ -416,6 +440,195 @@ namespace GhJSON.Core.Tests.DiffOperations
 
             var diff = GhJson.Diff(left, right);
             Assert.Null(diff.Patch.Patch.Connections);
+        }
+
+        [Fact]
+        public void Diff_NameSpelledVsIndexSpelledConnection_IsSameConnection()
+        {
+            // Left spells the wire by name only; right spells the same port by index.
+            var left = GhJson.CreateDocumentBuilder()
+                .AddComponent(SourceComponent(1, "out"))
+                .AddComponent(SinkComponent(2, "in"))
+                .AddConnection(new GhJsonConnection
+                {
+                    From = new GhJsonConnectionEndpoint { Id = 1, ParamName = "out" },
+                    To = new GhJsonConnectionEndpoint { Id = 2, ParamName = "in" },
+                })
+                .Build();
+
+            var right = GhJson.CreateDocumentBuilder()
+                .AddComponent(SourceComponent(1, "out"))
+                .AddComponent(SinkComponent(2, "in"))
+                .AddConnection(new GhJsonConnection
+                {
+                    From = new GhJsonConnectionEndpoint { Id = 1, ParamIndex = 0 },
+                    To = new GhJsonConnectionEndpoint { Id = 2, ParamIndex = 0 },
+                })
+                .Build();
+
+            var diff = GhJson.Diff(left, right);
+            Assert.Null(diff.Patch.Patch.Connections);
+        }
+
+        [Fact]
+        public void Diff_NameOnlyEndpoint_EmitsParamIndex()
+        {
+            // Diff tools SHOULD canonicalise endpoints to paramIndex.
+            var left = GhJson.CreateDocumentBuilder()
+                .AddComponent(SourceComponent(1, "out"))
+                .AddComponent(SinkComponent(2, "in"))
+                .Build();
+
+            var right = GhJson.CreateDocumentBuilder()
+                .AddComponent(SourceComponent(1, "out"))
+                .AddComponent(SinkComponent(2, "in"))
+                .AddConnection(new GhJsonConnection
+                {
+                    From = new GhJsonConnectionEndpoint { Id = 1, ParamName = "out" },
+                    To = new GhJsonConnectionEndpoint { Id = 2, ParamName = "in" },
+                })
+                .Build();
+
+            var diff = GhJson.Diff(left, right);
+            var added = Assert.Single(diff.Patch.Patch.Connections!.Add!);
+            Assert.Equal(0, added.From.ParamIndex);
+            Assert.Equal(0, added.To.ParamIndex);
+            // The name stays as a review aid — it must not be dropped.
+            Assert.Equal("out", added.From.ParamName);
+        }
+
+        [Fact]
+        public void ApplyPatch_RemoveByNameEndpoint_MatchesIndexedBaseConnection()
+        {
+            var doc = GhJson.CreateDocumentBuilder()
+                .AddComponent(SourceComponent(1, "out"))
+                .AddComponent(SinkComponent(2, "in"))
+                .AddConnection(new GhJsonConnection
+                {
+                    From = new GhJsonConnectionEndpoint { Id = 1, ParamIndex = 0 },
+                    To = new GhJsonConnectionEndpoint { Id = 2, ParamIndex = 0 },
+                })
+                .Build();
+
+            var patch = new GhPatchDocument
+            {
+                Patch = new GhPatchBody
+                {
+                    Connections = new GhPatchConnectionsOp
+                    {
+                        Remove = new List<GhJsonConnection>
+                        {
+                            new GhJsonConnection
+                            {
+                                From = new GhJsonConnectionEndpoint { Id = 1, ParamName = "out" },
+                                To = new GhJsonConnectionEndpoint { Id = 2, ParamName = "in" },
+                            },
+                        },
+                    },
+                },
+            };
+
+            var apply = GhJson.ApplyPatch(doc, patch);
+            Assert.True(apply.Success);
+            Assert.Equal(1, apply.ConnectionsRemoved);
+            Assert.True(apply.Document.Connections == null || apply.Document.Connections.Count == 0);
+        }
+
+        [Fact]
+        public void ApplyPatch_DisagreeingNameAndIndex_IsConflict()
+        {
+            // paramIndex 0 on the destination is "in"; spelling it "wrong" alongside
+            // the index must conflict, never silently re-resolve by name (spec §4.4).
+            var doc = GhJson.CreateDocumentBuilder()
+                .AddComponent(SourceComponent(1, "out"))
+                .AddComponent(SinkComponent(2, "in"))
+                .AddConnection(new GhJsonConnection
+                {
+                    From = new GhJsonConnectionEndpoint { Id = 1, ParamIndex = 0 },
+                    To = new GhJsonConnectionEndpoint { Id = 2, ParamIndex = 0 },
+                })
+                .Build();
+
+            var patch = new GhPatchDocument
+            {
+                Patch = new GhPatchBody
+                {
+                    Connections = new GhPatchConnectionsOp
+                    {
+                        Remove = new List<GhJsonConnection>
+                        {
+                            new GhJsonConnection
+                            {
+                                From = new GhJsonConnectionEndpoint { Id = 1, ParamIndex = 0 },
+                                To = new GhJsonConnectionEndpoint { Id = 2, ParamIndex = 0, ParamName = "wrong" },
+                            },
+                        },
+                    },
+                },
+            };
+
+            var apply = GhJson.ApplyPatch(doc, patch);
+            Assert.Contains(apply.Conflicts, c => c.Kind == PatchConflictKind.ConnectionNotFound);
+            Assert.Single(apply.Document.Connections!);
+        }
+
+        [Fact]
+        public void ApplyPatch_AddWithUnresolvableEndpoint_IsConflict()
+        {
+            var doc = GhJson.CreateDocumentBuilder()
+                .AddComponent(SourceComponent(1, "out"))
+                .AddComponent(SinkComponent(2, "in"))
+                .Build();
+
+            var patch = new GhPatchDocument
+            {
+                Patch = new GhPatchBody
+                {
+                    Connections = new GhPatchConnectionsOp
+                    {
+                        Add = new List<GhJsonConnection>
+                        {
+                            new GhJsonConnection
+                            {
+                                From = new GhJsonConnectionEndpoint { Id = 1, ParamIndex = 0 },
+                                To = new GhJsonConnectionEndpoint { Id = 2, ParamName = "ghost" },
+                            },
+                        },
+                    },
+                },
+            };
+
+            var apply = GhJson.ApplyPatch(doc, patch);
+            Assert.Contains(apply.Conflicts, c => c.Kind == PatchConflictKind.MatchNotFound);
+            Assert.True(apply.Document.Connections == null || apply.Document.Connections.Count == 0);
+        }
+
+        [Fact]
+        public void ApplyPatch_ResultConnections_OrderedByDestination()
+        {
+            // Wire order within one destination is preserved; the array is emitted
+            // ordered by (to.id, to.paramIndex) per specification §4.6.
+            var doc = GhJson.CreateDocumentBuilder()
+                .AddComponent(SourceComponent(1, "out"))
+                .AddComponent(SinkComponent(2, "a", "b"))
+                .AddComponent(SinkComponent(3, "in"))
+                .AddConnection(new GhJsonConnection
+                {
+                    From = new GhJsonConnectionEndpoint { Id = 1, ParamIndex = 0 },
+                    To = new GhJsonConnectionEndpoint { Id = 3, ParamIndex = 0 },
+                })
+                .AddConnection(new GhJsonConnection
+                {
+                    From = new GhJsonConnectionEndpoint { Id = 1, ParamIndex = 0 },
+                    To = new GhJsonConnectionEndpoint { Id = 2, ParamIndex = 0 },
+                })
+                .Build();
+
+            var apply = GhJson.ApplyPatch(doc, new GhPatchDocument { Patch = new GhPatchBody() });
+
+            Assert.Equal(2, apply.Document.Connections!.Count);
+            Assert.Equal(2, apply.Document.Connections[0].To.Id);
+            Assert.Equal(3, apply.Document.Connections[1].To.Id);
         }
 
         // ---- Serialization roundtrip ----

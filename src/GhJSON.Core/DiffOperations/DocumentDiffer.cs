@@ -366,19 +366,27 @@ namespace GhJSON.Core.DiffOperations
 
         private static GhPatchConnectionsOp? DiffConnections(GhJsonDocument left, GhJsonDocument right, DiffResult result)
         {
+            // Endpoints resolve against the parameter lists of the document each
+            // connection lives in (specification §4.4), so the same wire spelled
+            // by index on one side and by name on the other still compares equal.
+            var leftComponents = EndpointResolver.BuildComponentMap(left.Components);
+            var rightComponents = EndpointResolver.BuildComponentMap(right.Components);
+
             var leftSet = new HashSet<ConnectionKey>(
                 (left.Connections ?? Enumerable.Empty<GhJsonConnection>())
-                .Select(ConnectionKey.From));
+                .Select(c => ConnectionKey.From(c, leftComponents)));
             var rightSet = new HashSet<ConnectionKey>(
                 (right.Connections ?? Enumerable.Empty<GhJsonConnection>())
-                .Select(ConnectionKey.From));
+                .Select(c => ConnectionKey.From(c, rightComponents)));
 
             var add = (right.Connections ?? Enumerable.Empty<GhJsonConnection>())
-                .Where(c => !leftSet.Contains(ConnectionKey.From(c)))
+                .Where(c => !leftSet.Contains(ConnectionKey.From(c, rightComponents)))
+                .Select(c => CanonicalizeEndpoints(c, rightComponents))
                 .ToList();
 
             var remove = (left.Connections ?? Enumerable.Empty<GhJsonConnection>())
-                .Where(c => !rightSet.Contains(ConnectionKey.From(c)))
+                .Where(c => !rightSet.Contains(ConnectionKey.From(c, leftComponents)))
+                .Select(c => CanonicalizeEndpoints(c, leftComponents))
                 .ToList();
 
             if (add.Count == 0 && remove.Count == 0)
@@ -392,6 +400,55 @@ namespace GhJSON.Core.DiffOperations
                 Add = add.Count == 0 ? null : add,
                 Remove = remove.Count == 0 ? null : remove,
             };
+        }
+
+        /// <summary>
+        /// Returns a copy of the connection with each endpoint canonicalised per
+        /// the GhPatch specification: a resolvable <c>paramName</c> gains the
+        /// authoritative <c>paramIndex</c> (the name is kept as a review aid).
+        /// The caller's document objects are never mutated.
+        /// </summary>
+        private static GhJsonConnection CanonicalizeEndpoints(
+            GhJsonConnection connection,
+            IReadOnlyDictionary<int, GhJsonComponent> componentsById)
+        {
+            var copy = new GhJsonConnection
+            {
+                From = new GhJsonConnectionEndpoint
+                {
+                    Id = connection.From.Id,
+                    ParamName = connection.From.ParamName,
+                    ParamIndex = connection.From.ParamIndex,
+                },
+                To = new GhJsonConnectionEndpoint
+                {
+                    Id = connection.To.Id,
+                    ParamName = connection.To.ParamName,
+                    ParamIndex = connection.To.ParamIndex,
+                },
+                Boundary = connection.Boundary,
+            };
+
+            FillParamIndex(copy.From, isSource: true, componentsById);
+            FillParamIndex(copy.To, isSource: false, componentsById);
+            return copy;
+        }
+
+        private static void FillParamIndex(
+            GhJsonConnectionEndpoint endpoint,
+            bool isSource,
+            IReadOnlyDictionary<int, GhJsonComponent> componentsById)
+        {
+            if (endpoint.ParamIndex.HasValue || string.IsNullOrEmpty(endpoint.ParamName))
+            {
+                return;
+            }
+
+            var resolved = EndpointResolver.Resolve(endpoint, isSource, componentsById);
+            if (!resolved.Unresolved && resolved.Index.HasValue)
+            {
+                endpoint.ParamIndex = resolved.Index;
+            }
         }
 
         // ---------------- Groups ----------------

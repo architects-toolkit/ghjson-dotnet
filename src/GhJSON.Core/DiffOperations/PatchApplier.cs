@@ -212,7 +212,7 @@ namespace GhJSON.Core.DiffOperations
             ApplyGroups(patch.Patch.Groups, groupsList, componentsList, options, result);
 
             // ---- Connections (remove, add) ----
-            ApplyConnections(patch.Patch.Connections, connectionsList, options, result);
+            ApplyConnections(patch.Patch.Connections, connectionsList, componentsList, options, result);
 
             result.Document = new GhJsonDocument(
                 workingDoc.Schema,
@@ -587,26 +587,36 @@ namespace GhJSON.Core.DiffOperations
         private static void ApplyConnections(
             GhPatchConnectionsOp? op,
             List<GhJsonConnection> connectionsList,
+            List<GhJsonComponent> componentsList,
             ApplyPatchOptions options,
             ApplyPatchResult result)
         {
-            if (op == null)
+            if (op == null && connectionsList.Count == 0)
             {
                 return;
             }
 
+            // Endpoints resolve against the working component list per
+            // specification §4.4 — components.add has already run, so patch-added
+            // components resolve here too.
+            var componentsById = EndpointResolver.BuildComponentMap(componentsList);
+
             // Remove first so add can recreate equivalent ones (no-op replace).
-            if (op.Remove != null)
+            if (op?.Remove != null)
             {
                 foreach (var connection in op.Remove)
                 {
-                    var key = ConnectionKey.From(connection);
-                    var existing = connectionsList.FirstOrDefault(c => ConnectionKey.From(c).Equals(key));
+                    var from = EndpointResolver.Resolve(connection.From, isSource: true, componentsById);
+                    var to = EndpointResolver.Resolve(connection.To, isSource: false, componentsById);
+                    var key = ConnectionKey.From(connection, componentsById);
+                    var existing = from.Unresolved || to.Unresolved
+                        ? null
+                        : connectionsList.FirstOrDefault(c => ConnectionKey.From(c, componentsById).Equals(key));
                     if (existing == null)
                     {
                         result.Conflicts.Add(new PatchConflict(
                             PatchConflictKind.ConnectionNotFound,
-                            $"Connection from {connection.From.Id}/{connection.From.ParamName} to {connection.To.Id}/{connection.To.ParamName} not found.",
+                            $"Connection from {EndpointDescription(connection.From)} to {EndpointDescription(connection.To)} not found.",
                             "connections.remove"));
                         if (!options.ContinueOnConflict)
                         {
@@ -622,17 +632,35 @@ namespace GhJSON.Core.DiffOperations
                 }
             }
 
-            if (op.Add != null)
+            if (op?.Add != null)
             {
-                var existingKeys = new HashSet<ConnectionKey>(connectionsList.Select(ConnectionKey.From));
+                var existingKeys = new HashSet<ConnectionKey>(
+                    connectionsList.Select(c => ConnectionKey.From(c, componentsById)));
                 foreach (var connection in op.Add)
                 {
-                    var key = ConnectionKey.From(connection);
+                    var from = EndpointResolver.Resolve(connection.From, isSource: true, componentsById);
+                    var to = EndpointResolver.Resolve(connection.To, isSource: false, componentsById);
+                    if (from.Unresolved || to.Unresolved)
+                    {
+                        result.Conflicts.Add(new PatchConflict(
+                            PatchConflictKind.MatchNotFound,
+                            $"Connection endpoint did not resolve: from {EndpointDescription(connection.From)} to {EndpointDescription(connection.To)}.",
+                            "connections.add"));
+                        if (!options.ContinueOnConflict)
+                        {
+                            result.Success = false;
+                            return;
+                        }
+
+                        continue;
+                    }
+
+                    var key = ConnectionKey.From(connection, componentsById);
                     if (existingKeys.Contains(key))
                     {
                         result.Conflicts.Add(new PatchConflict(
                             PatchConflictKind.ConnectionAlreadyPresent,
-                            $"Connection from {connection.From.Id}/{connection.From.ParamName} to {connection.To.Id}/{connection.To.ParamName} already exists.",
+                            $"Connection from {EndpointDescription(connection.From)} to {EndpointDescription(connection.To)} already exists.",
                             "connections.add"));
                         if (!options.ContinueOnConflict)
                         {
@@ -648,6 +676,24 @@ namespace GhJSON.Core.DiffOperations
                     result.ConnectionsAdded++;
                 }
             }
+
+            // Emit the result ordered per specification §4.6: by destination
+            // endpoint (to.id, then to.paramIndex). The OrderBy is stable, so the
+            // per-destination wire order — including appended adds — is preserved.
+            var ordered = connectionsList
+                .OrderBy(c => c.To.Id)
+                .ThenBy(c => EndpointResolver.Resolve(c.To, isSource: false, componentsById).SortKey)
+                .ToList();
+            connectionsList.Clear();
+            connectionsList.AddRange(ordered);
+        }
+
+        private static string EndpointDescription(GhJsonConnectionEndpoint endpoint)
+        {
+            var parameter = endpoint.ParamIndex?.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                ?? endpoint.ParamName
+                ?? "_";
+            return endpoint.Id + "/" + parameter;
         }
 
         // ---------------- Helpers ----------------

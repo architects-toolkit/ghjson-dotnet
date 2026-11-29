@@ -29,7 +29,13 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
     /// </summary>
     internal sealed class ValueListHandler : IObjectHandler
     {
-        private static readonly Guid ValueListGuid = new Guid("0b59d304-6b5c-49ce-baaf-041dc057adcc");
+        /// <summary>
+        /// The component GUID of <see cref="GH_ValueList"/> — verified against
+        /// its <c>ComponentGuid</c> getter. Also serves as the extension's
+        /// canonical identity for the fallback resolution path when a
+        /// third-party value list declares an unserved component GUID.
+        /// </summary>
+        private static readonly Guid ValueListGuid = new Guid("00027467-0d24-4fa7-b178-8dc0ac5f42ec");
 
         /// <inheritdoc/>
         public int Priority => 100;

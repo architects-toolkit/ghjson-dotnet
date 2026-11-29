@@ -163,6 +163,15 @@ namespace GhJSON.Grasshopper.Serialization
 
         private static void RegisterBuiltInHandlers()
         {
+            // Pre-variable handlers (priority 1200) - the cluster's embedded
+            // document must be wrapped (producing its outer parameters) before
+            // variable-parameter reconciliation binds input/output settings
+            Register(new ClusterHandler());
+
+            // Pre-core handlers (priority 1100) - variable parameters must exist
+            // before names, modifiers, data and connections are applied
+            Register(new VariableParametersHandler());
+
             // Core handlers (priority 1000) - process first, establish base component structure
             Register(new IdentificationHandler());
             Register(new PivotHandler());
@@ -188,7 +197,22 @@ namespace GhJSON.Grasshopper.Serialization
             Register(new PythonScriptHandler());
             Register(new IronPythonScriptHandler());
             Register(new VBScriptHandler());
+            Register(new CSharpScriptSourceHandler());
+            Register(new LegacyDotNetScriptHandler());
             Register(new GhPythonScriptHandler());
+            Register(new ColourWheelHandler());
+            Register(new GradientHandler());
+            Register(new PathMapperHandler());
+            Register(new GraphMapperHandler());
+            Register(new GenePoolHandler());
+            Register(new GalapagosHandler());
+            Register(new OctopusHandler());
+            Register(new MetahopperHandler());
+            Register(new UrbanoHandler());
+            Register(new WallaceiHandler());
+            Register(new KarambaHandler());
+            Register(new IronbugHandler());
+            Register(new HumanHandler());
             Register(new SmartHopperStateHandler());
 
             // Generic state handler (priority 0) - fallback for any unhandled extensions

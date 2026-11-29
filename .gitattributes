@@ -1,0 +1,4 @@
+# Normalize text files to LF in the index so the embedded schema snapshot
+# stays byte-consistent with the canonical ghjson-spec blobs regardless of
+# each contributor's core.autocrlf setting.
+* text=auto

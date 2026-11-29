@@ -19,6 +19,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using GhJSON.Core.SchemaModels;
+using GhJSON.Grasshopper.Diagnostics;
 using Grasshopper.Kernel;
 
 namespace GhJSON.Grasshopper.PutOperations
@@ -77,8 +78,8 @@ namespace GhJSON.Grasshopper.PutOperations
         /// <summary>Component names that failed instantiation under the skip policy.</summary>
         internal List<string> FailedComponents = new List<string>();
 
-        /// <summary>Warnings collected during preparation.</summary>
-        internal List<string> Warnings = new List<string>();
+        /// <summary>Diagnostics collected during preparation.</summary>
+        internal List<GhJsonOperationDiagnostic> Diagnostics = new List<GhJsonOperationDiagnostic>();
 
         /// <summary>
         /// When preparation itself failed, the terminal <see cref="PutResult"/> to
@@ -123,7 +124,7 @@ namespace GhJSON.Grasshopper.PutOperations
             this.LayoutPositions.Clear();
             this.ReplacedPivots.Clear();
             this.FailedComponents.Clear();
-            this.Warnings.Clear();
+            this.Diagnostics.Clear();
         }
     }
 }

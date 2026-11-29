@@ -24,6 +24,7 @@ using GhJSON.Core.NameResolution;
 using GhJSON.Core.SchemaModels;
 using GhJSON.Grasshopper.ConnectionOperations;
 using GhJSON.Grasshopper.Deserialization;
+using GhJSON.Grasshopper.Diagnostics;
 using GhJSON.Grasshopper.GetOperations;
 using GhJSON.Grasshopper.LayoutRefinements;
 using GhJSON.Grasshopper.Serialization;
@@ -111,7 +112,6 @@ namespace GhJSON.Grasshopper.PutOperations
                     continue;
                 }
 
-                var errorCount = component.Errors?.Count ?? 0;
                 var obj = ComponentInstantiator.Create(
                     component,
                     existing != null
@@ -122,15 +122,19 @@ namespace GhJSON.Grasshopper.PutOperations
                             RegenerateInstanceGuids = false,
                             SkipInvalidComponents = options.SkipInvalidComponents,
                         }
-                        : deserializationOptions);
-                AppendNewComponentErrorsTo(prepared.Warnings, component, errorCount);
+                        : deserializationOptions,
+                    prepared.Diagnostics);
 
                 if (component.ExtensionData?.Count > 0)
                 {
-                    prepared.Warnings.Add(
+                    AddPreparedDiagnostic(
+                        prepared,
+                        GhJsonDiagnosticSeverity.Warning,
+                        "component.extension-data",
                         $"Component '{component.Name ?? component.ComponentGuid?.ToString() ?? "unknown"}' " +
                         $"carries unrecognized top-level properties ({string.Join(", ", component.ExtensionData.Keys)}) — " +
-                        "ignored. Component state belongs under componentState.extensions.");
+                        "ignored. Component state belongs under componentState.extensions.",
+                        component);
                 }
 
                 if (obj == null)
@@ -142,10 +146,11 @@ namespace GhJSON.Grasshopper.PutOperations
                             Success = false,
                             ErrorMessage = $"Failed to create component: {component.Name ?? component.ComponentGuid?.ToString()}",
                             FailedComponents = prepared.FailedComponents,
-                            Warnings = prepared.Warnings,
+                            Diagnostics = new List<GhJsonOperationDiagnostic>(prepared.Diagnostics),
+                            Warnings = ProjectWarnings(prepared.Diagnostics),
                         };
                         prepared.FailedComponents = new List<string>();
-                        prepared.Warnings = new List<string>();
+                        prepared.Diagnostics = new List<GhJsonOperationDiagnostic>();
                         return prepared;
                     }
 
@@ -202,7 +207,8 @@ namespace GhJSON.Grasshopper.PutOperations
             var options = prepared.Options;
             var effectiveOffset = prepared.EffectiveOffset;
             result.FailedComponents.AddRange(prepared.FailedComponents);
-            result.Warnings.AddRange(prepared.Warnings);
+            result.Diagnostics.AddRange(prepared.Diagnostics);
+            result.Warnings.AddRange(ProjectWarnings(prepared.Diagnostics));
 
             // Revalidate the bound targets before touching anything: a target deleted
             // between preparation and apply must fail the plan rather than silently
@@ -265,10 +271,8 @@ namespace GhJSON.Grasshopper.PutOperations
                     existing.RecordUndoEvent(updateUndoRecord);
                 }
 
-                var updateErrorCount = component.Errors?.Count ?? 0;
-                ObjectHandlerOrchestrator.Deserialize(component, existing);
-                ObjectHandlerOrchestrator.PostPlacement(component, existing);
-                AppendNewComponentErrors(result, component, updateErrorCount);
+                AddDiagnostics(result, ObjectHandlerOrchestrator.Deserialize(component, existing));
+                AddDiagnostics(result, ObjectHandlerOrchestrator.PostPlacement(component, existing));
 
                 result.UpdatedObjects.Add(existing);
                 result.ComponentsUpdated++;
@@ -372,9 +376,7 @@ namespace GhJSON.Grasshopper.PutOperations
                 ghDoc.AddObject(obj, false);
 
                 // Apply post-placement fixups for properties that get reset by AddedToDocument
-                var postErrorCount = component.Errors?.Count ?? 0;
-                ObjectHandlerOrchestrator.PostPlacement(component, obj);
-                AppendNewComponentErrors(result, component, postErrorCount);
+                AddDiagnostics(result, ObjectHandlerOrchestrator.PostPlacement(component, obj));
 
                 result.PlacedObjects.Add(obj);
                 addedObjects.Add(obj);
@@ -404,7 +406,10 @@ namespace GhJSON.Grasshopper.PutOperations
                         connection.SourceParamName,
                         connection.TargetParamName))
                 {
-                    result.Warnings.Add(
+                    AddDiagnostic(
+                        result,
+                        GhJsonDiagnosticSeverity.Warning,
+                        "connection.unresolved",
                         $"External connection from {connection.SourceGuid}.{connection.SourceParamName} " +
                         $"to {connection.TargetGuid}.{connection.TargetParamName} could not be restored.");
                 }
@@ -414,12 +419,14 @@ namespace GhJSON.Grasshopper.PutOperations
             Debug.WriteLine($"[CanvasPlacer.Put] Placed {result.ComponentsPlaced} components, {result.FailedComponents.Count} failed");
 #endif
 
-            // Late post-placement: resolve SmartHopper selectedObjects IDs to objects
+            // Late post-placement: resolve document links (SmartHopper
+            // selectedObjects, solver genome/fitness references, …) from
+            // numeric component IDs to the placed objects
             foreach (var component in document.Components)
             {
                 if (component.Id.HasValue && idToObject.TryGetValue(component.Id.Value, out var placedObj))
                 {
-                    SmartHopperStateHandler.ApplySelectedObjects(component, placedObj, idToObject);
+                    AddDiagnostics(result, ObjectHandlerOrchestrator.ApplyDocumentLinks(component, placedObj, idToObject));
                 }
             }
 
@@ -463,7 +470,11 @@ namespace GhJSON.Grasshopper.PutOperations
                     }
                     else
                     {
-                        result.Warnings.Add($"Failed to create group: {group.Name}");
+                        AddDiagnostic(
+                            result,
+                            GhJsonDiagnosticSeverity.Warning,
+                            "group.create-failed",
+                            $"Failed to create group: {group.Name}");
                     }
                 }
             }
@@ -498,48 +509,141 @@ namespace GhJSON.Grasshopper.PutOperations
         }
 
         /// <summary>
-        /// Appends component errors recorded since <paramref name="errorCount"/> was captured
-        /// to the result warnings, so per-handler deserialization failures stay visible even
-        /// though they no longer abort the operation.
+        /// Adds one typed diagnostic to a result and mirrors warning- and
+        /// error-severity messages into <see cref="PutResult.Warnings"/> so the
+        /// prose list stays a faithful projection of the typed collection.
         /// </summary>
-        private static void AppendNewComponentErrors(PutResult result, GhJsonComponent component, int errorCount)
+        private static void AddDiagnostic(
+            PutResult result,
+            GhJsonDiagnosticSeverity severity,
+            string code,
+            string message,
+            GhJsonComponent? component = null)
         {
-            AppendNewComponentErrorsTo(result.Warnings, component, errorCount);
-        }
-
-        /// <summary>
-        /// Appends component errors recorded since <paramref name="errorCount"/> was
-        /// captured to the given warning list — used during preparation where no
-        /// <see cref="PutResult"/> exists yet.
-        /// </summary>
-        private static void AppendNewComponentErrorsTo(List<string> warnings, GhJsonComponent component, int errorCount)
-        {
-            if (component.Errors != null && component.Errors.Count > errorCount)
+            result.Diagnostics.Add(new GhJsonOperationDiagnostic(
+                severity,
+                code,
+                message,
+                component?.Id,
+                component?.Name));
+            if (severity >= GhJsonDiagnosticSeverity.Warning)
             {
-                warnings.AddRange(component.Errors.Skip(errorCount));
+                result.Warnings.Add(message);
             }
         }
 
-        private static bool CreateConnection(GhJsonConnection connection, Dictionary<int, IGH_DocumentObject> idToObject, GhJsonDocument document, PutResult result)
+        /// <summary>
+        /// Adds a batch of diagnostics produced by a handler pass, mirroring
+        /// warning- and error-severity messages into <see cref="PutResult.Warnings"/>.
+        /// </summary>
+        private static void AddDiagnostics(PutResult result, IEnumerable<GhJsonOperationDiagnostic> diagnostics)
         {
-            if (!idToObject.TryGetValue(connection.From.Id, out var fromObj) ||
-                !idToObject.TryGetValue(connection.To.Id, out var toObj))
+            foreach (var diagnostic in diagnostics)
+            {
+                result.Diagnostics.Add(diagnostic);
+                if (diagnostic.Severity >= GhJsonDiagnosticSeverity.Warning)
+                {
+                    result.Warnings.Add(diagnostic.Message);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Adds one typed diagnostic to a preparation-in-progress handle.
+        /// </summary>
+        private static void AddPreparedDiagnostic(
+            PreparedPut prepared,
+            GhJsonDiagnosticSeverity severity,
+            string code,
+            string message,
+            GhJsonComponent? component = null)
+        {
+            prepared.Diagnostics.Add(new GhJsonOperationDiagnostic(
+                severity,
+                code,
+                message,
+                component?.Id,
+                component?.Name));
+        }
+
+        /// <summary>
+        /// Projects the warning/error-severity diagnostic messages into the
+        /// compatibility <see cref="PutResult.Warnings"/> list, preserving order.
+        /// </summary>
+        private static List<string> ProjectWarnings(IEnumerable<GhJsonOperationDiagnostic> diagnostics)
+        {
+            var warnings = new List<string>();
+            foreach (var diagnostic in diagnostics)
+            {
+                if (diagnostic.Severity >= GhJsonDiagnosticSeverity.Warning)
+                {
+                    warnings.Add(diagnostic.Message);
+                }
+            }
+
+            return warnings;
+        }
+
+        /// <summary>
+        /// Wires one declared connection between placed objects. Endpoints that
+        /// resolve to no placed object produce a <c>connection.unresolved</c>
+        /// diagnostic naming the offending endpoint ids — distinguishing ids
+        /// that were never declared in the document (malformed GhJSON or a
+        /// boundary reference) from declared components that failed to place.
+        /// </summary>
+        internal static bool CreateConnection(GhJsonConnection connection, Dictionary<int, IGH_DocumentObject> idToObject, GhJsonDocument document, PutResult result)
+        {
+            var fromPlaced = idToObject.TryGetValue(connection.From.Id, out var fromObj);
+            var toPlaced = idToObject.TryGetValue(connection.To.Id, out var toObj);
+            if (!fromPlaced || !toPlaced)
             {
                 var missingFrom = document.Components.FirstOrDefault(c => c.Id == connection.From.Id);
                 var missingTo = document.Components.FirstOrDefault(c => c.Id == connection.To.Id);
                 var fromName = missingFrom?.Name ?? $"id:{connection.From.Id}";
                 var toName = missingTo?.Name ?? $"id:{connection.To.Id}";
-                result.Warnings.Add($"Connection from '{fromName}' to '{toName}' lost: component not installed.");
+
+                var reasons = new List<string>(2);
+                if (!fromPlaced)
+                {
+                    reasons.Add(missingFrom != null
+                        ? $"component '{fromName}' was not placed"
+                        : connection.Boundary == true
+                            ? $"source id {connection.From.Id} is on another page (boundary connection)"
+                            : $"source id {connection.From.Id} is not declared in the document");
+                }
+
+                if (!toPlaced)
+                {
+                    reasons.Add(missingTo != null
+                        ? $"component '{toName}' was not placed"
+                        : connection.Boundary == true
+                            ? $"target id {connection.To.Id} is on another page (boundary connection)"
+                            : $"target id {connection.To.Id} is not declared in the document");
+                }
+
+                AddDiagnostic(
+                    result,
+                    GhJsonDiagnosticSeverity.Warning,
+                    "connection.unresolved",
+                    $"Connection from '{fromName}' to '{toName}' lost: {string.Join("; ", reasons)}.",
+                    missingTo ?? missingFrom);
                 return false;
             }
 
-            var sourceResolution = ConnectionHelper.TryResolveEndpointParam(fromObj, connection.From, input: false);
-            var targetResolution = ConnectionHelper.TryResolveEndpointParam(toObj, connection.To, input: true);
+            // Both endpoints resolved to placed objects (fromPlaced/toPlaced).
+            var sourceResolution = ConnectionHelper.TryResolveEndpointParam(fromObj!, connection.From, input: false);
+            var targetResolution = ConnectionHelper.TryResolveEndpointParam(toObj!, connection.To, input: true);
 
             if (!sourceResolution.Resolved || !targetResolution.Resolved)
             {
                 var reason = !sourceResolution.Resolved ? sourceResolution.Error : targetResolution.Error;
-                result.Warnings.Add($"Connection from '{fromObj.Name}' ({connection.From.ParamName}) to '{toObj.Name}' ({connection.To.ParamName}) lost: {reason}");
+                var targetComponent = document.Components.FirstOrDefault(c => c.Id == connection.To.Id);
+                AddDiagnostic(
+                    result,
+                    GhJsonDiagnosticSeverity.Warning,
+                    "connection.unresolved",
+                    $"Connection from '{fromObj!.Name}' ({connection.From.ParamName}) to '{toObj!.Name}' ({connection.To.ParamName}) lost: {reason}",
+                    targetComponent);
                 return false;
             }
 

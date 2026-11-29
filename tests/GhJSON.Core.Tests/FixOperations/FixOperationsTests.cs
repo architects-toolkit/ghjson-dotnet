@@ -243,6 +243,49 @@ namespace GhJSON.Core.Tests.FixOperations
         }
 
         [Fact]
+        public void Fix_RemoveInvalidConnections_PreservesBoundaryConnections()
+        {
+            // Boundary connections legitimately reference component ids on other
+            // pages — the validator reports them as informational, PageJoiner
+            // preserves them, and fix must never delete them.
+            var doc = new GhJsonDocument(
+                schema: GhJson.CurrentVersion,
+                metadata: null,
+                components: new[] { new GhJsonComponent { Name = "A", Id = 1 } },
+                connections: new[]
+                {
+                    new GhJsonConnection
+                    {
+                        From = new GhJsonConnectionEndpoint { Id = 1, ParamName = "X" },
+                        To = new GhJsonConnectionEndpoint { Id = 99, ParamName = "A" },
+                        Boundary = true
+                    },
+                    new GhJsonConnection
+                    {
+                        From = new GhJsonConnectionEndpoint { Id = 77, ParamName = "X" },
+                        To = new GhJsonConnectionEndpoint { Id = 1, ParamName = "A" }
+                    }
+                },
+                groups: null);
+
+            var options = new FixOptions
+            {
+                RemoveInvalidConnections = true,
+                AssignMissingIds = false,
+                GenerateMissingInstanceGuids = false,
+                FixMetadata = false,
+                NormalizeEnumCasing = false
+            };
+            var result = GhJson.Fix(doc, options);
+
+            Assert.True(result.WasModified);
+            var remaining = Assert.Single(result.Document.Connections!);
+            Assert.True(remaining.Boundary);
+            Assert.Equal(1, remaining.From.Id);
+            Assert.Equal(99, remaining.To.Id);
+        }
+
+        [Fact]
         public void Fix_RemoveInvalidGroupMembers_RemovesMissingMembers()
         {
             var doc = new GhJsonDocument(

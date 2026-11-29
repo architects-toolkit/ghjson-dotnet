@@ -36,7 +36,10 @@
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
-    <PackageReference Include="Grasshopper" Version="8.24.25281.15001" />
+    <!-- PrivateAssets disables the Grasshopper package's copy-local stripping so
+         the test host can load Grasshopper.dll standalone (no Rhino runtime needed
+         for the serialization tests). -->
+    <PackageReference Include="Grasshopper" Version="8.24.25281.15001" PrivateAssets="all" />
     <PackageReference Include="RhinoCommon" Version="8.24.25281.15001" />
   </ItemGroup>
 

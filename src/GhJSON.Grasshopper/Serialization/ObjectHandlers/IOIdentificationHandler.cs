@@ -16,7 +16,6 @@
  */
 
 using System.Collections.Generic;
-using System.Linq;
 using GhJSON.Core.SchemaModels;
 using Grasshopper.Kernel;
 
@@ -65,17 +64,25 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
         /// <inheritdoc/>
         public void Deserialize(GhJsonComponent component, IGH_DocumentObject obj)
         {
-            if (obj is IGH_Component comp)
+            if (obj is IGH_Component)
             {
-                DeserializeParameters(component.InputSettings, comp.Params.Input);
-                DeserializeParameters(component.OutputSettings, comp.Params.Output);
+                // Settings bind through the shared ParameterBinding seam: variable
+                // parameter sides pair positionally after maintenance, ordinary
+                // sides bind by unique exact name.
+                foreach (var side in new[] { GH_ParameterSide.Input, GH_ParameterSide.Output })
+                {
+                    foreach (var (paramSettings, param) in HandlerExecutionContext.BindParameters(component, obj, side))
+                    {
+                        ApplyParameterSettings(paramSettings, param);
+                    }
+                }
             }
             else if (obj is IGH_Param param)
             {
-                var settings = component.OutputSettings?.FirstOrDefault(s => s.ParameterName == param.Name);
-                if (settings != null)
+                var pairs = ParameterBinding.Bind(component.OutputSettings, new[] { param }, ordered: false);
+                foreach (var (paramSettings, boundParam) in pairs)
                 {
-                    ApplyParameterSettings(settings, param);
+                    ApplyParameterSettings(paramSettings, boundParam);
                 }
             }
         }
@@ -96,13 +103,29 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
             }
         }
 
+        /// <summary>
+        /// Computes the <see cref="GhJsonParameterSettings.ParameterName"/> a
+        /// parameter serializes under: the parameter's name, or a
+        /// <c>param_{instanceGuid}</c> fallback when the name is empty. Every
+        /// handler that enriches or looks up a settings entry for the same
+        /// parameter must use this same key, or an unnamed parameter ends up
+        /// with a duplicated settings entry (one keyed by the fallback, one by
+        /// the empty name).
+        /// </summary>
+        /// <param name="param">The live parameter.</param>
+        /// <returns>The settings key.</returns>
+        internal static string ParameterSettingsName(IGH_Param param)
+        {
+            return string.IsNullOrEmpty(param.Name)
+                ? $"param_{param.InstanceGuid}"
+                : param.Name;
+        }
+
         private static GhJsonParameterSettings CreateParameterSettings(IGH_Param param)
         {
             var settings = new GhJsonParameterSettings
             {
-                ParameterName = string.IsNullOrEmpty(param.Name)
-                    ? $"param_{param.InstanceGuid}"
-                    : param.Name
+                ParameterName = ParameterSettingsName(param)
             };
 
             if (param.NickName != param.Name)
@@ -111,38 +134,6 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
             }
 
             return settings;
-        }
-
-        private static void DeserializeParameters(
-            List<GhJsonParameterSettings>? settings,
-            IList<IGH_Param> parameters)
-        {
-            if (settings == null || parameters == null)
-            {
-                return;
-            }
-
-            foreach (var paramSettings in settings)
-            {
-                var param = FindParameter(parameters, paramSettings.ParameterName);
-                if (param != null)
-                {
-                    ApplyParameterSettings(paramSettings, param);
-                }
-            }
-        }
-
-        private static IGH_Param? FindParameter(IList<IGH_Param> parameters, string name)
-        {
-            foreach (var param in parameters)
-            {
-                if (param.Name == name)
-                {
-                    return param;
-                }
-            }
-
-            return null;
         }
 
         private static void ApplyParameterSettings(GhJsonParameterSettings settings, IGH_Param param)

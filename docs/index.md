@@ -20,7 +20,7 @@ This folder contains documentation for the **ghjson-dotnet** project — the .NE
 See the [README](../README.md) for:
 
 - **Supported Features** — Core operations and Grasshopper integration capabilities
-- **Supported Data Types** — 15 built-in serializers (text, number, integer, boolean, color, point, vector, line, plane, circle, arc, box, rectangle, interval, bounds)
+- **Supported Data Types** — 24 built-in serializers (text, number, integer, boolean, datetime, guid, char, culture, complex, path, color, point, vector, line, plane, circle, arc, box, rectangle, interval, interval2d, transform, matrix, bounds)
 - **Supported Component Handlers** — 12 extension handlers (number slider, panel, scribble, value list, button, toggle, colour swatch, C#/Python/IronPython/GhPython/VB scripts) + 9 core handlers
 
 ## Packages

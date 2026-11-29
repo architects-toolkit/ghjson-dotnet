@@ -207,6 +207,10 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
             }
 
             varParamComp.VariableParameterMaintenance();
+
+            // The parameter lists were rebuilt: bindings cached by earlier
+            // handlers no longer describe the live shape.
+            HandlerExecutionContext.Current?.InvalidateParameterBindings();
         }
 
         private static void RecreateParameters(
@@ -640,6 +644,31 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
             return comp.GetType().Name == "ZuiPythonComponent";
         }
 
+        /// <summary>
+        /// Determines whether the serialized document owns this component's
+        /// parameter shape: script payloads always carry one of the script
+        /// extension keys, and <see cref="Deserialize"/> rebuilds the parameter
+        /// lists from settings in declared order.
+        /// </summary>
+        /// <param name="component">The serialized component definition.</param>
+        /// <returns><see langword="true"/> when script shape rules apply.</returns>
+        internal static bool OwnsParameterShape(GhJsonComponent component)
+        {
+            return HasScriptExtension(component);
+        }
+
+        /// <summary>
+        /// Determines whether the live component instance is a script component
+        /// whose parameter shape <see cref="Deserialize"/> owns — the safety net
+        /// for documents that lack script extension keys.
+        /// </summary>
+        /// <param name="comp">The live component.</param>
+        /// <returns><see langword="true"/> when the instance is script-owned.</returns>
+        internal static bool OwnsParameterShape(IGH_Component comp)
+        {
+            return IsScriptComponent(comp);
+        }
+
         private static bool HasScriptExtension(GhJsonComponent component)
         {
             if (component.ComponentState?.Extensions == null)
@@ -651,7 +680,9 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
                    component.ComponentState.Extensions.ContainsKey("gh.python") ||
                    component.ComponentState.Extensions.ContainsKey("gh.ironpython") ||
                    component.ComponentState.Extensions.ContainsKey("gh.vbscript") ||
-                   component.ComponentState.Extensions.ContainsKey("gh.ghpython");
+                   component.ComponentState.Extensions.ContainsKey("gh.ghpython") ||
+                   component.ComponentState.Extensions.ContainsKey("gh.csharpscript") ||
+                   component.ComponentState.Extensions.ContainsKey("gh.legacyscript");
         }
 
         private static IGH_Param? FindParamByName(IList<IGH_Param> parameters, string name)

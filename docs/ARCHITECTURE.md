@@ -53,6 +53,7 @@ ghjson-dotnet/
 │       ├── Deserialization/            # GH object deserialization
 │       ├── GetOperations/              # GH object retrieval operations from canvas
 │       ├── PutOperations/              # GH object placement operations on canvas
+│       ├── PreviewOperations/          # Runtime document preview state (get/set, never serialized)
 │       ├── LayoutRefinements/          # Adapter measuring live objects into core node metrics
 │       ├── Validation/                 # GH-specific validation (could all validation be moved to Core?)
 │       ├── Utils/                      # Utility functions
@@ -255,6 +256,10 @@ namespace GhJSON.Grasshopper
         public static CanvasSelector Select(GH_Document document);
         public static CanvasSelector Select(IEnumerable<IGH_DocumentObject> objects);
 
+        // Preview (runtime document preview state — never serialized)
+        public static DocumentPreviewState? GetPreviewState(GH_Document? document = null);
+        public static DocumentPreviewState? SetPreviewState(DocumentPreviewUpdate update, GH_Document? document = null);
+
         // Data Type Extensibility
         public static void RegisterCustomDataTypeSerializer<T>(IDataTypeSerializer<T> serializer);
         public static void UnregisterCustomDataTypeSerializer<T>();
@@ -267,6 +272,16 @@ namespace GhJSON.Grasshopper
     }
 }
 ```
+
+### Document preview state (runtime only)
+
+`PreviewOperations` exposes a document's preview settings through a typed facade — **runtime inspection and control only; none of it is part of the GhJSON document schema**:
+
+- `DocumentPreviewState` snapshots `GH_Document.PreviewMode` (`GH_PreviewMode`: `Disabled`/`Wireframe`/`Shaded`), `PreviewFilter` (`GH_PreviewFilter`: `None`/`Selected`), `PreviewMeshType` (`GH_PreviewMesh`: `None`/`LowQuality`/`HighQuality`/`Document`/`Custom`), the stored custom parameters (`PreviewCustomMeshParameters`), the resolved effective parameters (`PreviewCurrentMeshParameters()` — captured value-by-value because the returned instance may be shared), the `PreviewBoundary` polygon as canvas-space `PointF`s, and `ContainsCustomPreviewObjects`.
+- `DocumentPreviewUpdate` is a partial patch — every field nullable, only supplied values applied (`HasChanges` reports whether anything would change). `CustomMeshParameters` merges over the stored parameters via a fresh `MeshingParameters` copy (the document's instance is never mutated in place); `BoundaryPoints` (≥3 points) replaces the boundary while `ClearBoundary` removes it. `Validate()` rejects degenerate polygons before any mutation.
+- `PreviewMeshParameters` is the nullable-field mirror of `Rhino.Geometry.MeshingParameters` — the same surface Grasshopper's mesh-settings dialog edits (`SimplePlanes`, `JaggedSeams`, `RefineGrid`, `DoublePrecision`, `ComputeCurvature`, `ClosedObjectPostProcess`, `GridMinCount`/`GridMaxCount`, `GridAngle`/`GridAspectRatio`/`GridAmplification`, `Tolerance`/`MinimumTolerance`/`RelativeTolerance`, `MinimumEdgeLength`/`MaximumEdgeLength`, `RefineAngle`, `TextureRange`; the derived `RefineAngleInDegrees` is intentionally not carried).
+- `DocumentPreview` (internal) marshals all access through `UiThreadDispatcher.RunAndWait`. After an applied change it calls `doc.ExpirePreview(redraw: true)` so the viewport conduit rebuilds preview meshes — guarded, since a hidden document has no conduit. Preview settings are document view settings: Grasshopper records no undo for them, so the calls are not undoable; `SetPreviewState` instead returns the post-update state.
+- Facade entry points on `GhJsonGrasshopper`: `GetPreviewState(GH_Document? document = null)` and `SetPreviewState(DocumentPreviewUpdate update, GH_Document? document = null)`; a `null` document resolves to the active canvas document and a missing document yields `null`.
 
 ---
 
@@ -292,7 +307,27 @@ All data types use a **prefix:value** format for explicit type identification. E
 | Box | `boxOXY` | `boxOXY:ox,oy,oz;xx,xy,xz;yx,yy,yz;x0,x1;y0,y1;z0,z1` | `boxOXY:0,0,0;1,0,0;0,1,0;-5,5;-5,5;0,10` |
 | Rectangle | `rectangleCXY` | `rectangleCXY:cx,cy,cz;xx,xy,xz;yx,yy,yz;w,h` | `rectangleCXY:0,0,0;1,0,0;0,1,0;10,5` |
 | Interval | `interval` | `interval:min<max` | `interval:0.0<10.0` |
+| Interval2d | `interval2d` | `interval2d:uMin<uMax;vMin<vMax` | `interval2d:0<1;0<1` |
 | Bounds | `bounds` | `bounds:WxH` | `bounds:100x200` |
+| Transform | `transform` | `transform:m00,m01,...,m33` (row-major 4×4) | `transform:1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1` |
+| DateTime | `datetime` | `datetime:<ISO-8601 roundtrip>` | `datetime:2026-11-24T10:30:00.0000000Z` |
+| Guid | `guid` | `guid:<uuid>` | `guid:3fa85f64-5717-4562-b3fc-2c963f66afa6` |
+| Complex | `complex` | `complex:re,im` | `complex:1.5,-2.25` |
+| Matrix | `matrix` | `matrix:RxC;m00,m01,...,mRC` (row-major) | `matrix:2x2;1,0,0,1` |
+| GH_Path | `path` | `path:{i;j;...}` (bare `i;j` and empty `path:` accepted) | `path:{0;1;2}` |
+| CultureInfo | `culture` | `culture:<name>` (empty = invariant) | `culture:en-US` |
+| Char | `char` | `char:<c>` | `char:x` |
+
+### Marker values
+
+Data-tree items that cannot round-trip as ordinary typed values use explicit marker tokens instead of degrading to `text:`:
+
+| Marker | Meaning | Restore behavior |
+|--------|---------|------------------|
+| `null:` | The source item was an explicit `null` goo slot. | Restores an empty slot at the same index. |
+| `unhandled:<clr-type>[:<summary>]` | The value has no registered serializer (declared loss). Referenced Rhino geometry also emits `unhandled:<type>:Referenced Rhino geometry`. | Restores an empty slot at the same index and reports a `data.declared-loss` diagnostic. |
+
+Both markers are decoded by the shared `GhJsonValueCodec`, which classifies tokens as `Value`, `Null`, `DeclaredLoss`, or `Invalid`. `guid:` is always an ordinary UUID value, never a marker. Sparse item indexes are preserved (gaps become empty slots), and a token that fails to decode fails the whole import for that parameter rather than applying a shifted tree. Surgical edits via `EditParamData`/`EditPanelData` accept ordinary values only and reject marker tokens without mutation.
 
 ### Data Type Extensibility
 
@@ -385,6 +420,17 @@ Connections reference parameters using either `paramName` or `paramIndex`:
 
 Use `paramIndex` for reliable matching when parameter names may vary due to localization or custom nicknames.
 
+**Resolution rules** (`ConnectionHelper.TryResolveEndpointParam`, exposed publicly as `GhJsonGrasshopper.TryResolveEndpoint`):
+
+- An explicit `paramIndex` is authoritative: it selects the parameter at that position after variable-parameter maintenance. When `paramName` is also supplied it must match that parameter's name or nickname — a disagreement is reported as a conflict, never silently resolved by name.
+- A name-only endpoint resolves exclusively through a unique exact match on name or nickname (case-insensitive). Ambiguous or missing names produce a typed `EndpointResolution` failure instead of a first-match fallback.
+- Standalone parameters (`IGH_Param`) resolve to themselves; objects that are neither components nor parameters cannot be wired.
+- Unresolved or conflicting endpoints surface as warnings/diagnostics at the operation boundary rather than being dropped silently.
+
+Parameter *settings* bind to live parameters through the shared `ParameterBinding` seam (`Serialization/ParameterBinding.cs`): variable-parameter components whose shape is owned by the grow/recreate pipeline bind positionally after maintenance, while ordinary sparse settings bind only by unique exact name. `ScriptIOHandler` owns the shape of script components, so those never use positional binding.
+
+**Wire order preservation** (`CanvasReader.ExtractConnections`): multi-source wire order is semantic — Grasshopper merges a parameter's sources in `IGH_Param.Sources` order. The emitted `connections` array is therefore ordered by destination endpoint (`to.id`, `to.paramIndex`) and, within each destination parameter, by the source's index inside `Sources`. Since `IGH_Param.AddSource` appends, consumers replaying the array in document order rebuild the captured order. Recipient→owner resolution uses a parameter→owner map rather than `IGH_Param.Attributes`, which is null until `CreateAttributes` runs.
+
 ---
 
 ## Metadata Properties
@@ -402,7 +448,8 @@ The `metadata` object contains document-level information:
 | `rhinoVersion` | string | The Rhino version this definition was created with. |
 | `grasshopperVersion` | string | The Grasshopper version this definition was created with. |
 | `tags` | string[] | List of tags for categorizing and searching definitions. |
-| `dependencies` | string[] | List of required plugin dependencies. |
+| `dependencies` | string[] | Grasshopper library names serving the document's components (core libraries excluded). |
+| `unresolvedDependencies` | object[] | Component types no installed library serves — `{ componentGuid, name?, source?, family? }` markers. `family` is a best-effort product hint (the user object's declared category, else its containing product folder). |
 | `componentCount` | integer | Total number of components in the document. |
 | `connectionCount` | integer | Total number of connections in the document. |
 | `groupCount` | integer | Total number of groups in the document. |
@@ -453,8 +500,25 @@ Extensions allow component handlers to add specialized properties without modify
 | `gh.csharp` | C# Script code, marshalling options |
 | `gh.python` | Python 3 Script code, marshalling options |
 | `gh.ironpython` | IronPython Script code, marshalling options |
-| `gh.ghpython` | Legacy GhPython script code |
-| `gh.vbscript` | VB Script code sections (imports, script, additional) |
+| `gh.ghpython` | Legacy GhPython (`ZuiPythonComponent`) script code plus the ZuiPython flags (`hideCodeInput`, `hideOutput`, `isAdvancedMode`, `inputIsPath`, `marshalOutGuids`) — covers Ladybug Tools/Honeybee user objects; the extension's canonical GUID is the `ZuiPythonComponent` type GUID used by the identity-fallback resolution path |
+| `gh.vbscript` | VB Script code sections (imports, script, additional), incl. the `*_OBSOLETE` variant |
+| `gh.csharpscript` | Classic C# Script code sections (imports, script, additional) |
+| `gh.legacyscript` | Legacy C#/VB Script source + references (`ComponentLegacy*`) |
+| `gh.colourwheel` | Colour Wheel style + grip/luminance/saturation/range arrays |
+| `gh.cluster` | Cluster embedded document (a complete nested GhJSON document — hooks are ordinary components, clusters nest) + ordered `inputs`/`outputs` hook declarations; `protected`/`filePath` markers cover password-protected and file-referenced clusters |
+| `gh.genepool` | Gene Pool (`GalapagosGeneListObject`) bounds/count/decimals + ordered value list; restore re-applies `decimals → bounds → count → values` and verifies the written values |
+| `gh.galapagos` | Galapagos solver: `genomes`/`fitness` document links + projected `GP_SolverSettings` (enum names, `Infinity`/`NaN` string sentinels, coupling/coalescence/mutation tables) |
+| `octopus.solver` | Octopus solver (third-party): `genomes`/`objectives` document links + `genomeSettings`/`objectiveSettings` wrapper lists + the 53-member scalar `GA` whitelist (the native GZip+`BinaryFormatter` GA snapshot is intentionally not reproduced) |
+| `metahopper.selection` | Metahopper selection components (third-party): `selection` document links (active-first union of the active/inactive GUID lists) — the component resolves selected objects by GUID at runtime, so the ids are restored through the shared document-link pass |
+| `urbano.state` | Urbano components/parameters (third-party): `items` archive-item capture (native `Write`/`Read` replay for `'Persona'`/`'AmenityCapacityData'` strings) plus `parameters` carrying the multi-select `a` CSV and toggle `Value` state restored through direct field mutation (native `Read` NREs on sparse chunks) |
+| `human.valuelist` | Human plugin value-list parameters (third-party): `listMode` (`GH_ValueListMode` name — the same enum as `gh.valuelist`), ordered `items` (`name`/`expression`, plus per-item `selected` on `Human.GH_ValueList`) and `selectedIndex` for the deprecated `Human.Deprecated.GH_ValueList_old` single `ListIndex` selection |
+| `wallacei.solver` | Wallacei X evolutionary engine (third-party): `items` replays the component's own archive items (the `allFitness`/`allFrontIdx`/`allGenomes`/`curFrontIdx`/`curFrontIdxSave`/`popGen`/`total` CSV run state + `wlcDone` flag) through a sparse `GH_LooseChunk` fed to the native `Read()`; no document links — gene associations ride the wired `Genes` input |
+| `karamba.state` | Karamba3D components (third-party, ~106 component types): `items` + `chunks` capture the component's non-standard archive delta (e.g. `ExecuteParallel`, `ParamsHidden`, `ExportFilePath`, `GradientIndex`, the `EvalUnits` menu chunk) verbatim via the shared `ArchiveChunkProjection`, replayed through a sparse `GH_LooseChunk` to the native `Read()` — the standard surface is filtered both ways |
+| `gh.generic.state` | Explicitly registered component state members (`properties` object). See below. |
+
+**Document-object links:** extension payloads that reference other components store component ids (never instance GUIDs). Handlers implementing `IDocumentLinkHandler` capture raw GUIDs during `Serialize`, then `ObjectHandlerOrchestrator.ConvertDocumentLinkGuids` (called by `CanvasReader` after id assignment) rewrites them to ids — unresolved targets are dropped/nulled with a warning — and `ApplyDocumentLinks` (called by `CanvasPlacer` after all objects are placed) resolves ids back onto the live object. `SmartHopperStateHandler`'s `selectedObjects`, `gh.galapagos`, `octopus.solver`, and `metahopper.selection` ride this pass. The third-party handlers resolve their plugin surfaces by reflection against the loaded AppDomain — Galapagos/Octopus/Metahopper/Urbano/Wallacei/Karamba assemblies are not compile-time references — and the optimizer handlers use all-or-nothing validation (`{key}.invalid-state` diagnostics leave live state untouched).
+
+**`gh.generic.state` contract:** `GenericStateHandler` captures and restores only members declared in `GenericStateMemberRegistry` — there is no broad reflection over arbitrary public members, so a JSON payload cannot trigger setters that were never opted in. Each member is a `GenericStateMember(name, valueType, read, write)` built through the typed `Member<TObject,TValue>` factory; member order is deterministic and defines capture/restore order. Built-in contracts cover `GH_MultiDimensionalSlider` (`SliderMode`, `XInterval`, `YInterval`, `ZInterval`, `Value`), `GH_DialKnob` (`Minimum`, `Maximum`, `Range`, `Decimals`, `Limit`, `Value`), `GH_DigitScroller` (`Digits`, `Radix`, `Prefix`, `Suffix`, `Value` — the raw digit buffer restores through the display-symmetric `GH_DigitNumber` setter plus the private `m_currentValue` sink), `GH_GeometryPipeline` (`LayerFilter`, `NameFilter`, `TypeFilter`, `IncludeLocked`, `IncludeHidden`, `GroupByLayer`, `GroupByType`) and `GH_Timer` (`Interval`, `LockTargets`). Component-library types that are not compile-time references register through a late-bound path that resolves the CLR type from the loaded AppDomain (`Component_Expression` → `Expression`, `CalendarObject` → `LocalDate`, `IOComponents.DataIO.DataInputComponent` → `SourceFile`/`DelayOnSourceChangeTicks`, `DataOutputComponent` → `Destination`, `GalapagosComponents.GalapagosFitnessLandscape` → `ColourMode`/`ContourMode`/`Remap`, `MetaHopper.GroupToggler` → `Enabled`/`ToggleActive`/`ToggleVisible` (fields written directly — the native `Read` throws on sparse chunks — with the `enabled` → button-attribute replication), `MetaHopper.InputNameComponent` → `HasNameParameter`). Third-party plugin families registered through the generic spec builder (`LateBoundMemberSpec.Prop`/`Field`/`PropToField` — capture via the public property where the native `Write()` does, restore through the sink the native `Read()` uses, plus the plugin's own `UpdateMenu`/`updateMessage`/`AssignMessage` resync hooks): Human (bake flags, `DynamicPipeline` filters, `invert`/`LiveMode`/`AnimateRestore`/`RestoreFrames`, the to-screen/viewport-filter families, `enableFullPath`, `explodeGeom`, `ScreenToWorldTag` enums — `PreviouslyBakedGuids` excluded as session-local Rhino references), HumanUI (`ButtonStyle`/`ClickMode`/`ChildStatus` enums, `showLabel`/`DoVLChecking`/`MakeChild`/`AddEventsEnabled`/`EnableHorizScroll` flags — `SaveElementState` excluded: its dictionary is keyed by live WPF element GUIDs), LunchBox (`Encryption`/`Format` mode strings with `Enable*`/`AssignMessage` mirrors, `DataStruct` with `_asColumns`/`_dataStruct` mirrors) and LunchBoxML (`m_useCDF`/`m_maxBins`, `columns` + `UpdateParamNames` output rebuild, the three `*_Param` mode enums), `LadybugGrasshopper.Ladybug_ImageViewer` → `Scale`/`DisableClickable`/`SaveImgWithCoords` (fields written directly — the native `Read()` bug that restores `SaveImgWithCoords` into `DisableClickable` is not reproduced), and `WeaverbirdBeakCommon.ISubDBaseComponent` → `DynamicPreview` (shape-detected private field of the nested `DynamicPreviewMethods` enum — the SubD family's context-menu calculation-level restraint, serialized by enum name). Additional contracts are opt-in through `GenericStateMemberRegistry.Register` (currently internal to `GhJSON.Grasshopper`; a public registration facade is a possible future API). On restore, unknown keys are ignored with a `generic-state.unknown-member` diagnostic, conversion failures report `generic-state.conversion-failed`, missing contracts report `generic-state.no-contract`, and failed writes report `generic-state.write-failed`.
 
 **Example with extensions:**
 
@@ -554,7 +618,7 @@ The object serialization is designed to extend compatibility with new components
 ### Deserialization process
 
 1. The Deserialize method receives a list of GhJsonComponent.
-2. For each component, `ComponentInstantiator` tries to create the object by GUID first, then by exact name, then by fuzzy name resolution (alias dictionary + approximate matching via `ComponentNameResolver`).
+2. For each component, `ComponentInstantiator` resolves the object: a declared `componentGuid` is strict identity — it is tried via `EmitObjectProxy` first, followed by the deterministic GUIDs behind registered extension keys, and when every explicit path misses instantiation stops with a `component.unresolved-identity` diagnostic instead of substituting a name-matched type. When the declared GUID misses but an extension key's canonical GUID resolves (e.g. `gh.ghpython` → the `ZuiPythonComponent` type GUID), the component is placed through the base type's identity and a `component.identity-fallback` warning is reported. Only components without `componentGuid` (authored documents) continue to exact-name match, alias dictionary, and fuzzy name resolution via `ComponentNameResolver`.
 3. For each component, the ObjectHandlerOrchestrator checks all compatible handlers and applies all them in the priority order.
 4. For property value deserialization, the ObjectHandlerOrchestrator checks for compatible DataTypeSerializers. This is easier than serialization, because all DataTypes use a prefix to identify the data type.
 5. Subsequent handlers will never set again properties that were already set by previous handlers. This protection is ensured at ObjectHandlerOrchestrator level, not at IObjectHandler level.
@@ -607,3 +671,42 @@ ObjectHandlerRegistry.Register(new IronPythonScriptHandler(), priority: 100);
 ObjectHandlerRegistry.Register(new VBScriptHandler(), priority: 100);
 ObjectHandlerRegistry.Register(new GhPythonScriptHandler(), priority: 100);
 ```
+
+---
+
+## Operation-Boundary Diagnostics and Capture Coverage
+
+Diagnostics and coverage are produced at the Grasshopper operation boundary — never stored inside the serialized document model.
+
+### Capture coverage
+
+`CanvasReader` classifies each component once while serializing and returns the assessment together with the document:
+
+```csharp
+public static GhJsonDocument Serialize(
+    IEnumerable<IGH_DocumentObject> objects,
+    SerializationOptions? options,
+    out IReadOnlyList<GhJsonCaptureIssue> coverage);
+```
+
+The existing `Serialize(objects, options)` overload delegates to this method and discards the coverage. `GhJsonCaptureIssue(componentId, name, library, coverage)` carries one entry per returned component; when pagination is active the coverage list is filtered to the returned page. `SerializationCoverage` values:
+
+| Value | Meaning |
+|-------|---------|
+| `NotAssessed` | No dedicated contract applied and no loss evidence exists. |
+| `Dedicated` | A specialized handler extension was captured (handler evidence, not a completeness guarantee). |
+| `Partial` | Only `gh.generic.state` captured the component's state. |
+| `Uncovered` | Advisory heuristic: a non-Grasshopper-assembly object was serialized with no handler extension; custom state is likely but not proven lost. |
+
+Consumers must not parse warning prose to determine coverage; the human-readable warnings remain for file-level consumers.
+
+### Restore diagnostics
+
+`GhJsonOperationDiagnostic(severity, code, message, componentId?, componentName?)` (`GhJSON.Grasshopper.Diagnostics`) is the typed diagnostic record. A `HandlerExecutionContext` scopes each handler pass (deserialize, apply, post-placement): built-in handlers report through it with stable codes such as `data.declared-loss`, `data.import-failed`, `generic-state.*`, and `handler.warning`/`handler.error` for third-party handlers that still use the mutable prose lists. Diagnostics already persisted on the source document are never replayed as new findings.
+
+Results surface typed diagnostics alongside the legacy prose channels:
+
+- `PutResult.Diagnostics` — new list; `PutResult.Warnings` remains as a compatibility projection of warning/error-severity diagnostics.
+- `DeserializationResult.Diagnostics` — diagnostics collected while instantiating/applying components; `Warnings` keeps its prose projection.
+- `GhJsonGrasshopper.ApplyParamData(param, settings, out IReadOnlyList<GhJsonOperationDiagnostic> diagnostics)` — overload of the existing `ApplyParamData` that reports data-tree decode findings.
+- `ObjectHandlerOrchestrator.Deserialize`/`PostPlacement`/`ApplyDocumentLinks` return the diagnostics they produced (internal API).

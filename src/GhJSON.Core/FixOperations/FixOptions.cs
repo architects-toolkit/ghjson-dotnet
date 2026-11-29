@@ -54,6 +54,9 @@ namespace GhJSON.Core.FixOperations
 
         /// <summary>
         /// Gets or sets a value indicating whether to remove invalid connections.
+        /// Connections marked <c>boundary: true</c> are never removed — they
+        /// legitimately reference component ids outside the document (page
+        /// boundary). Removals are recorded in <see cref="FixResult.AppliedActions"/>.
         /// </summary>
         public bool RemoveInvalidConnections { get; set; } = true;
 

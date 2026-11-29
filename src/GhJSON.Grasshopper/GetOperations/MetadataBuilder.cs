@@ -18,6 +18,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using GhJSON.Core.SchemaModels;
 using Grasshopper;
@@ -83,7 +84,11 @@ namespace GhJSON.Grasshopper.GetOperations
     ///   </item>
     ///   <item>
     ///     <term>dependencies</term>
-    ///     <description>Non-standard plugin assemblies used by components</description>
+    ///     <description>Grasshopper libraries serving the components, excluding core libraries</description>
+    ///   </item>
+    ///   <item>
+    ///     <term>unresolvedDependencies</term>
+    ///     <description>Component types no registered library serves (markers, not names)</description>
     ///   </item>
     ///   <item>
     ///     <term>generatorName</term>
@@ -257,37 +262,252 @@ namespace GhJSON.Grasshopper.GetOperations
         }
 
         /// <summary>
-        /// Collects non-standard plugin dependencies from component assemblies.
+        /// Component-server lookup seams. Production code resolves through
+        /// <see cref="Instances.ComponentServer"/>; tests substitute these
+        /// delegates because the component server cannot initialize off-Rhino.
         /// </summary>
+        internal static Func<IGH_DocumentObject, GH_AssemblyInfo?>? FindAssemblyByObjectOverride { get; set; }
+
+        /// <summary>
+        /// Proxy lookup seam used to classify why a component GUID is not
+        /// served by any library. See <see cref="FindAssemblyByObjectOverride"/>.
+        /// </summary>
+        internal static Func<Guid, IGH_ObjectProxy?>? EmitObjectProxyOverride { get; set; }
+
+        /// <summary>
+        /// Collects plugin dependencies for the captured objects.
+        /// </summary>
+        /// <remarks>
+        /// Attribution follows the Grasshopper component/library registration,
+        /// not the object's CLR assembly: a component hosted inside another
+        /// framework (for example a script component configured by a
+        /// user-object package) is attributed to the library that serves its
+        /// <see cref="IGH_DocumentObject.ComponentGuid"/>. Objects whose GUID
+        /// no registered library serves are recorded in
+        /// <see cref="GhJsonMetadata.UnresolvedDependencies"/>.
+        /// When the component server is not loaded (off-Rhino hosts), the
+        /// legacy CLR-assembly heuristic applies instead.
+        /// </remarks>
         private static void ApplyDependencies(GhJsonMetadata metadata, List<IGH_DocumentObject> components)
         {
             try
             {
-                var deps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var grasshopperAssembly = typeof(Instances).Assembly.GetName().Name;
-
-                foreach (var obj in components)
+                if (FindAssemblyByObjectOverride != null || Instances.IsComponentServer)
                 {
-                    var asmName = obj.GetType().Assembly.GetName().Name;
-                    if (asmName != null &&
-                        !asmName.StartsWith("Grasshopper", StringComparison.OrdinalIgnoreCase) &&
-                        !asmName.StartsWith("RhinoCommon", StringComparison.OrdinalIgnoreCase) &&
-                        !asmName.StartsWith("GH_IO", StringComparison.OrdinalIgnoreCase) &&
-                        !asmName.Equals(grasshopperAssembly, StringComparison.OrdinalIgnoreCase))
-                    {
-                        deps.Add(asmName);
-                    }
+                    ApplyDependenciesViaComponentServer(metadata, components);
                 }
-
-                if (deps.Count > 0)
+                else
                 {
-                    metadata.Dependencies = new List<string>(deps);
+                    ApplyDependenciesViaAssemblies(metadata, components);
                 }
             }
             catch
             {
                 // Ignore dependency collection errors
             }
+        }
+
+        /// <summary>
+        /// Attributes each object to the Grasshopper library serving its
+        /// <see cref="IGH_DocumentObject.ComponentGuid"/> via
+        /// <see cref="GH_ComponentServer.FindAssemblyByObject(IGH_DocumentObject)"/>.
+        /// Core libraries are skipped; unserved component GUIDs become
+        /// unresolved markers (deduplicated by GUID).
+        /// </summary>
+        internal static void ApplyDependenciesViaComponentServer(GhJsonMetadata metadata, List<IGH_DocumentObject> components)
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var unresolved = new List<GhJsonUnresolvedDependency>();
+            var seenUnresolved = new HashSet<Guid>();
+
+            foreach (var obj in components)
+            {
+                GH_AssemblyInfo? info = null;
+                try
+                {
+                    info = FindAssemblyByObject(obj);
+                }
+                catch
+                {
+                    // A library that fails to report is treated as unresolved.
+                }
+
+                if (info != null)
+                {
+                    if (info.IsCoreLibrary)
+                    {
+                        continue;
+                    }
+
+                    var name = !string.IsNullOrWhiteSpace(info.Name) ? info.Name : info.AssemblyName;
+                    if (!string.IsNullOrWhiteSpace(name))
+                    {
+                        names.Add(name!);
+                    }
+
+                    continue;
+                }
+
+                var guid = obj.ComponentGuid;
+                if (!seenUnresolved.Add(guid))
+                {
+                    continue;
+                }
+
+                var details = UnservedDetails(guid);
+                unresolved.Add(new GhJsonUnresolvedDependency
+                {
+                    ComponentGuid = guid,
+                    Name = SafeObjectName(obj),
+                    Source = details.Source,
+                    Family = details.Family
+                });
+            }
+
+            if (names.Count > 0)
+            {
+                metadata.Dependencies = names
+                    .OrderBy(value => value, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
+
+            if (unresolved.Count > 0)
+            {
+                metadata.UnresolvedDependencies = unresolved;
+            }
+        }
+
+        /// <summary>
+        /// Fallback attribution by CLR assembly name, used only when the
+        /// Grasshopper component server is not loaded. Matches the pre-fix
+        /// behavior; unlike the server path it cannot detect unserved GUIDs.
+        /// </summary>
+        internal static void ApplyDependenciesViaAssemblies(GhJsonMetadata metadata, List<IGH_DocumentObject> components)
+        {
+            var deps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var grasshopperAssembly = typeof(Instances).Assembly.GetName().Name;
+
+            foreach (var obj in components)
+            {
+                var asmName = obj.GetType().Assembly.GetName().Name;
+                if (asmName != null &&
+                    !asmName.StartsWith("Grasshopper", StringComparison.OrdinalIgnoreCase) &&
+                    !asmName.StartsWith("RhinoCommon", StringComparison.OrdinalIgnoreCase) &&
+                    !asmName.StartsWith("GH_IO", StringComparison.OrdinalIgnoreCase) &&
+                    !asmName.Equals(grasshopperAssembly, StringComparison.OrdinalIgnoreCase))
+                {
+                    deps.Add(asmName);
+                }
+            }
+
+            if (deps.Count > 0)
+            {
+                metadata.Dependencies = deps
+                    .OrderBy(value => value, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
+        }
+
+        /// <summary>
+        /// Classifies why no library serves <paramref name="componentGuid"/>:
+        /// <c>userobject</c> when a user-object proxy owns the GUID,
+        /// otherwise <c>unresolved</c>. When the proxy reports a declared
+        /// category or a user-object file location, it also yields a
+        /// best-effort product-family hint so consumers can name the package
+        /// to install (for example <c>"Ladybug"</c>).
+        /// </summary>
+        private static (string Source, string? Family) UnservedDetails(Guid componentGuid)
+        {
+            try
+            {
+                var proxy = EmitProxy(componentGuid);
+                if (proxy != null && proxy.Kind == GH_ObjectType.UserObject)
+                {
+                    return (GhJsonUnresolvedDependency.SourceUserObject, UnservedFamily(proxy));
+                }
+            }
+            catch
+            {
+                // Fall through to the generic marker.
+            }
+
+            return (GhJsonUnresolvedDependency.SourceUnresolved, null);
+        }
+
+        /// <summary>
+        /// Best-effort product-family hint for an unserved user-object proxy:
+        /// the declared component category when the proxy reports one
+        /// (Ladybug Tools user objects declare <c>"Ladybug"</c>,
+        /// <c>"Honeybee"</c>, <c>"Dragonfly"</c>, …), else the product folder
+        /// containing the <c>.ghuser</c> file — the parent directory of a
+        /// conventional <c>&lt;product&gt;/user_objects/*.ghuser</c> path.
+        /// Returns <see langword="null"/> when neither source reports
+        /// anything meaningful.
+        /// </summary>
+        private static string? UnservedFamily(IGH_ObjectProxy proxy)
+        {
+            try
+            {
+                var category = proxy.Desc?.Category;
+                if (!string.IsNullOrWhiteSpace(category))
+                {
+                    return category;
+                }
+            }
+            catch
+            {
+                // A proxy that cannot report its descriptor still gets a folder hint.
+            }
+
+            try
+            {
+                var location = proxy.Location;
+                if (!string.IsNullOrWhiteSpace(location))
+                {
+                    var parentName = Path.GetFileName(Path.GetDirectoryName(location));
+                    if (string.Equals(parentName, "user_objects", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(parentName, "UserObjects", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Conventional layout: <product>/user_objects/<file>.ghuser —
+                        // the product folder is the grandparent directory.
+                        parentName = Path.GetFileName(Path.GetDirectoryName(Path.GetDirectoryName(location)));
+                    }
+
+                    return string.IsNullOrWhiteSpace(parentName) ? null : parentName;
+                }
+            }
+            catch
+            {
+                // Location probing is a hint only — never fail metadata over it.
+            }
+
+            return null;
+        }
+
+        private static string? SafeObjectName(IGH_DocumentObject obj)
+        {
+            try
+            {
+                return obj.Name;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static GH_AssemblyInfo? FindAssemblyByObject(IGH_DocumentObject obj)
+        {
+            return FindAssemblyByObjectOverride != null
+                ? FindAssemblyByObjectOverride(obj)
+                : Instances.ComponentServer.FindAssemblyByObject(obj);
+        }
+
+        private static IGH_ObjectProxy? EmitProxy(Guid guid)
+        {
+            return EmitObjectProxyOverride != null
+                ? EmitObjectProxyOverride(guid)
+                : Instances.ComponentServer.EmitObjectProxy(guid);
         }
     }
 }

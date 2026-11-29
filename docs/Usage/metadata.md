@@ -29,7 +29,8 @@ When metadata is enabled, the following properties are automatically populated:
 | `componentCount` | Component list | Number of serialized components |
 | `connectionCount` | Connection list | Number of extracted connections |
 | `groupCount` | Group list | Number of extracted groups |
-| `dependencies` | Component assemblies | List of non-standard plugin assemblies |
+| `dependencies` | Component server | Grasshopper library names serving each component's `ComponentGuid` (core libraries excluded) |
+| `unresolvedDependencies` | Component server | Component GUIDs no registered library serves — `{ componentGuid, name?, source?, family? }` markers; `family` is a best-effort product hint (declared category or product folder) |
 | `generatorName` | Default: `"ghjson-dotnet"` | Name of the generating tool |
 | `generatorVersion` | Assembly version | Version of the ghjson-dotnet library |
 
@@ -84,6 +85,9 @@ var doc = GhJsonGrasshopper.Get(options);
     "grasshopperVersion": "1.0.0007",
     "tags": ["facade", "parametric", "curtain-wall"],
     "dependencies": ["Kangaroo2Component", "LunchBox"],
+    "unresolvedDependencies": [
+      { "componentGuid": "2b1a0f52-4c1f-4c93-9f42-9d5a1e5f4e2a", "name": "Ladybug Sunpath", "source": "userobject", "family": "Ladybug" }
+    ],
     "componentCount": 42,
     "connectionCount": 58,
     "groupCount": 5,
@@ -131,7 +135,8 @@ All metadata properties are optional. The full schema is defined in the [GhJSON 
 | `rhinoVersion` | string | The Rhino version this definition was created with |
 | `grasshopperVersion` | string | The Grasshopper version this definition was created with |
 | `tags` | string[] | List of tags for categorizing and searching definitions |
-| `dependencies` | string[] | List of required plugin dependencies |
+| `dependencies` | string[] | Grasshopper library names serving the document's components (core libraries excluded) |
+| `unresolvedDependencies` | object[] | Component types no installed library serves — `{ componentGuid, name?, source?, family? }` markers |
 | `componentCount` | integer | Total number of components in the document |
 | `connectionCount` | integer | Total number of connections in the document |
 | `groupCount` | integer | Total number of groups in the document |
@@ -147,4 +152,4 @@ The metadata building logic is encapsulated in the `MetadataBuilder` class (`GhJ
 2. **Extracts version info** from Rhino and Grasshopper APIs
 3. **Calculates counts** from the serialized components, connections, and groups
 4. **Applies generator info** with fallback to assembly version
-5. **Collects dependencies** by scanning component assemblies for non-standard plugins
+5. **Collects dependencies** by attributing each component's `ComponentGuid` through the Grasshopper component server (`GH_ComponentServer.FindAssemblyByObject`), so hosted types — e.g. a script component configured by a user-object package — are attributed to the library that actually serves them rather than to their CLR hosting assembly. Component GUIDs no registered library serves are recorded in `unresolvedDependencies` (`source: "userobject"` when a user-object proxy owns the GUID, otherwise `"unresolved"`), with a `family` hint derived from the unserved proxy's declared category (e.g. `"Ladybug"`) or — failing that — the product folder of a conventional `<product>/user_objects/*.ghuser` path. The legacy CLR-assembly scan applies only when the component server is not loaded (off-Rhino hosts).

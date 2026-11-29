@@ -28,8 +28,10 @@ using GhJSON.Core.SchemaModels;
 using GhJSON.Grasshopper.ConnectionOperations;
 using GhJSON.Grasshopper.DeleteOperations;
 using GhJSON.Grasshopper.Deserialization;
+using GhJSON.Grasshopper.Diagnostics;
 using GhJSON.Grasshopper.GetOperations;
 using GhJSON.Grasshopper.LayoutRefinements;
+using GhJSON.Grasshopper.PreviewOperations;
 using GhJSON.Grasshopper.PutOperations;
 using GhJSON.Grasshopper.Serialization;
 using GhJSON.Grasshopper.Serialization.ObjectHandlers;
@@ -58,6 +60,22 @@ namespace GhJSON.Grasshopper
             IEnumerable<IGH_DocumentObject> objects,
             SerializationOptions? options = null)
         {
+            return Serialize(objects, options, out _);
+        }
+
+        /// <summary>
+        /// Serializes Grasshopper objects and returns the coverage assessment for
+        /// the components in the returned document, without a second capture.
+        /// </summary>
+        /// <param name="objects">The objects to serialize.</param>
+        /// <param name="options">Optional serialization options.</param>
+        /// <param name="coverage">The coverage of each returned component.</param>
+        /// <returns>A GhJSON document containing the serialized objects.</returns>
+        public static GhJsonDocument Serialize(
+            IEnumerable<IGH_DocumentObject> objects,
+            SerializationOptions? options,
+            out IReadOnlyList<GhJsonCaptureIssue> coverage)
+        {
             options ??= SerializationOptions.Default;
 
             // Convert SerializationOptions to GetOptions for shared extraction logic
@@ -82,8 +100,9 @@ namespace GhJSON.Grasshopper
                 MetadataGeneratorVersion = options.MetadataGeneratorVersion,
             };
 
-            // Delegate to shared document creation logic
-            return CanvasReader.CreateDocument(objects.ToList(), getOptions);
+            var result = CanvasReader.CaptureObjects(objects.ToList(), getOptions);
+            coverage = result.Coverage;
+            return result.Document;
         }
 
         #endregion
@@ -105,8 +124,16 @@ namespace GhJSON.Grasshopper
 
             foreach (var component in document.Components)
             {
-                var errorCount = component.Errors?.Count ?? 0;
-                var obj = ComponentInstantiator.Create(component, options);
+                var componentDiagnostics = new List<GhJsonOperationDiagnostic>();
+                var obj = ComponentInstantiator.Create(component, options, componentDiagnostics);
+                result.Diagnostics.AddRange(componentDiagnostics);
+                foreach (var diagnostic in componentDiagnostics)
+                {
+                    if (diagnostic.Severity >= GhJsonDiagnosticSeverity.Warning)
+                    {
+                        result.Warnings.Add(diagnostic.Message);
+                    }
+                }
 
                 if (obj == null)
                 {
@@ -127,12 +154,6 @@ namespace GhJSON.Grasshopper
                     {
                         result.IdToObjectMapping[component.Id.Value] = obj;
                     }
-                }
-
-                // Surface handler failures recorded on the component during instantiation.
-                if ((component.Errors?.Count ?? 0) > errorCount)
-                {
-                    result.Warnings.AddRange(component.Errors!.Skip(errorCount));
                 }
             }
 
@@ -314,6 +335,47 @@ namespace GhJSON.Grasshopper
             CancellationToken cancellationToken)
         {
             return UiThreadDispatcher.PostAsync(work, queuedStartBudget, cancellationToken);
+        }
+
+        #endregion
+
+        #region Preview (document preview state)
+
+        /// <summary>
+        /// Captures the runtime preview state of a Grasshopper document: the preview
+        /// display mode, preview filter, preview mesh source, the stored custom
+        /// meshing parameters, the effective parameters and the preview boundary.
+        /// This is a live-document view only — preview state is not part of the
+        /// GhJSON document schema. Executes on the UI thread.
+        /// </summary>
+        /// <param name="document">The document to inspect; when null the active canvas document is used.</param>
+        /// <returns>The document preview state, or <see langword="null"/> when there is no document.</returns>
+        public static DocumentPreviewState? GetPreviewState(GH_Document? document = null)
+        {
+            return DocumentPreview.GetState(document ?? CanvasReader.GetActiveDocument());
+        }
+
+        /// <summary>
+        /// Applies a partial update to a Grasshopper document's runtime preview
+        /// state. Only the fields supplied on <paramref name="update"/> are applied;
+        /// the document's preview caches are then expired so the viewport reflects
+        /// the new settings, and the resulting state is returned. Preview settings
+        /// are document view settings — like Grasshopper's own UI, the change is
+        /// not undoable. Executes on the UI thread.
+        /// </summary>
+        /// <param name="update">The partial preview update to apply.</param>
+        /// <param name="document">The document to update; when null the active canvas document is used.</param>
+        /// <returns>The post-update document preview state, or <see langword="null"/> when there is no document.</returns>
+        public static DocumentPreviewState? SetPreviewState(
+            DocumentPreviewUpdate update,
+            GH_Document? document = null)
+        {
+            if (update == null)
+            {
+                throw new ArgumentNullException(nameof(update));
+            }
+
+            return DocumentPreview.SetState(document ?? CanvasReader.GetActiveDocument(), update);
         }
 
         #endregion
@@ -573,6 +635,27 @@ namespace GhJSON.Grasshopper
         public static bool ApplyParamData(IGH_Param param, GhJsonParameterSettings settings)
         {
             return InternalizedDataHandler.ApplyParamData(param, settings);
+        }
+
+        /// <summary>
+        /// Applies persistent (internalized) data to a live canvas parameter,
+        /// collecting the typed diagnostics produced while decoding (declared
+        /// losses, unconvertible values, malformed tokens). Same contract as
+        /// <see cref="ApplyParamData(IGH_Param, GhJsonParameterSettings)"/>.
+        /// </summary>
+        /// <param name="param">The parameter to mutate.</param>
+        /// <param name="settings">The parameter settings carrying the internalized data tree.</param>
+        /// <param name="diagnostics">The diagnostics from this operation.</param>
+        /// <returns><c>true</c> if the persistent data was replaced; <c>false</c> if the parameter is not persistent or has no data to apply.</returns>
+        public static bool ApplyParamData(
+            IGH_Param param,
+            GhJsonParameterSettings settings,
+            out IReadOnlyList<GhJsonOperationDiagnostic> diagnostics)
+        {
+            var collected = new List<GhJsonOperationDiagnostic>();
+            var applied = InternalizedDataHandler.ApplyParamData(param, settings, collected);
+            diagnostics = collected.AsReadOnly();
+            return applied;
         }
 
         #endregion

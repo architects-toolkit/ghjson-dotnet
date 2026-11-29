@@ -21,6 +21,7 @@ using System.Diagnostics;
 using System.Linq;
 using GhJSON.Core.NameResolution;
 using GhJSON.Core.SchemaModels;
+using GhJSON.Grasshopper.Diagnostics;
 using GhJSON.Grasshopper.Serialization;
 using Grasshopper;
 using Grasshopper.Kernel;
@@ -34,23 +35,49 @@ namespace GhJSON.Grasshopper.Deserialization
     internal static class ComponentInstantiator
     {
         /// <summary>
+        /// Proxy lookup seam: production code resolves through
+        /// <see cref="Instances.ComponentServer"/>; tests substitute this
+        /// delegate because the component server cannot initialize off-Rhino.
+        /// </summary>
+        internal static Func<Guid, IGH_ObjectProxy?>? EmitObjectProxyOverride { get; set; }
+
+        private static IGH_ObjectProxy? EmitProxy(Guid guid)
+        {
+            return EmitObjectProxyOverride != null
+                ? EmitObjectProxyOverride(guid)
+                : Instances.ComponentServer.EmitObjectProxy(guid);
+        }
+
+        /// <summary>
         /// Creates a document object from a GhJSON component definition.
         /// <para>Resolution order (first match wins):</para>
         /// <list type="number">
         ///   <item>Explicit <c>ComponentGuid</c>.</item>
-        ///   <item>Exact component name match.</item>
-        ///   <item>Alias resolution (<see cref="ComponentNameResolver.ResolveAlias"/> — deterministic).</item>
+        ///   <item>Exact component name match (only when no <c>componentGuid</c> is declared).</item>
+        ///   <item>Alias resolution (<see cref="ComponentNameResolver.ResolveAlias"/> — deterministic; only without <c>componentGuid</c>).</item>
         ///   <item>Extension key → GUID (deterministic, via registered handlers).</item>
-        ///   <item>Extension key → handler's canonical name → fuzzy match (first source of truth).</item>
-        ///   <item>Original name → fuzzy match (second source of truth).</item>
+        ///   <item>Extension key → handler's canonical name → fuzzy match (first source of truth; only without <c>componentGuid</c>).</item>
+        ///   <item>Original name → fuzzy match (second source of truth; only without <c>componentGuid</c>).</item>
         /// </list>
+        /// <para>
+        /// A declared <c>componentGuid</c> makes identity strict: when neither it
+        /// nor any extension-key GUID resolves, creation fails with a
+        /// <c>component.unresolved-identity</c> diagnostic instead of falling
+        /// back to name substitution, which would silently instantiate a
+        /// different component type.
+        /// </para>
         /// </summary>
         /// <param name="component">The component definition.</param>
         /// <param name="options">Deserialization options.</param>
+        /// <param name="diagnostics">Optional collection that receives the typed
+        /// diagnostics produced while instantiating and configuring the object.</param>
         /// <returns>The created document object, or null if creation failed. When creation
         /// throws, the component's <see cref="GhJsonComponent.Errors"/> list records the
         /// failure so callers can report it, and null is returned.</returns>
-        public static IGH_DocumentObject? Create(GhJsonComponent component, DeserializationOptions options)
+        public static IGH_DocumentObject? Create(
+            GhJsonComponent component,
+            DeserializationOptions options,
+            ICollection<GhJsonOperationDiagnostic>? diagnostics = null)
         {
 #if DEBUG
             Debug.WriteLine($"[ComponentInstantiator.Create] Creating component: {component.Name ?? "unknown"}, GUID: {component.ComponentGuid}");
@@ -58,7 +85,7 @@ namespace GhJSON.Grasshopper.Deserialization
 
             try
             {
-                var proxy = Resolve(component);
+                var proxy = Resolve(component, out var unresolvedIdentity);
 
                 IGH_DocumentObject? obj;
 
@@ -67,6 +94,22 @@ namespace GhJSON.Grasshopper.Deserialization
 #if DEBUG
                     Debug.WriteLine($"[ComponentInstantiator.Create] Failed to resolve component: {component.Name ?? component.ComponentGuid?.ToString()}");
 #endif
+                    if (unresolvedIdentity)
+                    {
+                        var message =
+                            $"Component '{component.Name ?? component.ComponentGuid?.ToString() ?? "unknown"}' " +
+                            $"declares componentGuid '{component.ComponentGuid}' but no installed plugin serves " +
+                            "that component type. The component was skipped instead of being substituted by name.";
+                        component.Errors ??= new List<string>();
+                        component.Errors.Add(message);
+                        diagnostics?.Add(new GhJsonOperationDiagnostic(
+                            GhJsonDiagnosticSeverity.Error,
+                            "component.unresolved-identity",
+                            message,
+                            component.Id,
+                            component.Name));
+                    }
+
                     return null;
                 }
 
@@ -77,6 +120,32 @@ namespace GhJSON.Grasshopper.Deserialization
                     Debug.WriteLine($"[ComponentInstantiator.Create] Proxy resolved but CreateInstance() returned null for: {proxy.Desc.Name}");
 #endif
                     return null;
+                }
+
+                // Identity fallback: the declared componentGuid was unserved and
+                // an extension key's canonical GUID resolved instead. The placed
+                // object works (the captured extension carries the inner state)
+                // but carries the base type's identity — a re-capture would emit
+                // that base type's componentGuid. Surface this honestly.
+                if (component.ComponentGuid.HasValue &&
+                    component.ComponentGuid != Guid.Empty &&
+                    proxy.Guid != component.ComponentGuid.Value &&
+                    EmitProxy(component.ComponentGuid.Value) == null)
+                {
+                    var claim = ResolveFallbackClaim(component, proxy);
+                    var placedName = proxy.Desc?.Name ?? proxy.Guid.ToString();
+                    var message =
+                        $"Component '{component.Name ?? component.ComponentGuid?.ToString() ?? "unknown"}' " +
+                        $"declares componentGuid '{component.ComponentGuid}' which no installed plugin serves; " +
+                        $"it was rebuilt through the '{claim}' extension identity as '{placedName}' " +
+                        "instead. The placed component works but carries the base type's identity — " +
+                        "a later re-capture emits the base type's componentGuid.";
+                    diagnostics?.Add(new GhJsonOperationDiagnostic(
+                        GhJsonDiagnosticSeverity.Warning,
+                        "component.identity-fallback",
+                        message,
+                        component.Id,
+                        component.Name));
                 }
 
 #if DEBUG
@@ -98,7 +167,14 @@ namespace GhJSON.Grasshopper.Deserialization
                 obj.CreateAttributes();
 
                 // Apply properties using handlers
-                ObjectHandlerOrchestrator.Deserialize(component, obj);
+                var handlerDiagnostics = ObjectHandlerOrchestrator.Deserialize(component, obj);
+                if (diagnostics != null)
+                {
+                    foreach (var diagnostic in handlerDiagnostics)
+                    {
+                        diagnostics.Add(diagnostic);
+                    }
+                }
 
 #if DEBUG
                 Debug.WriteLine($"[ComponentInstantiator.Create] Finished deserializing properties for: {obj.Name}");
@@ -116,6 +192,12 @@ namespace GhJSON.Grasshopper.Deserialization
 #endif
                 component.Errors ??= new List<string>();
                 component.Errors.Add($"Component '{component.Name ?? "unknown"}' failed to instantiate: {ex.Message}");
+                diagnostics?.Add(new GhJsonOperationDiagnostic(
+                    GhJsonDiagnosticSeverity.Error,
+                    "component.instantiate-failed",
+                    component.Errors[^1],
+                    component.Id,
+                    component.Name));
                 return null;
             }
         }
@@ -128,44 +210,70 @@ namespace GhJSON.Grasshopper.Deserialization
         /// </summary>
         internal static IGH_ObjectProxy? Resolve(GhJsonComponent component)
         {
+            return Resolve(component, out _);
+        }
+
+        /// <summary>
+        /// Resolves a <see cref="GhJsonComponent"/> to an <see cref="IGH_ObjectProxy"/>.
+        /// </summary>
+        /// <remarks>
+        /// When the component carries a real <see cref="GhJsonComponent.ComponentGuid"/>
+        /// (captured documents always do), resolution is <strong>strict</strong>: only
+        /// explicit-GUID paths are tried — the declared GUID itself, then the
+        /// deterministic GUIDs behind any registered extension keys. When every
+        /// explicit path misses, the serving plugin is absent; rather than
+        /// silently instantiating a different type by name, resolution fails and
+        /// <paramref name="unresolvedIdentity"/> is set so the caller can emit a
+        /// <c>component.unresolved-identity</c> diagnostic. Components without a
+        /// GUID (authored documents) keep the full name/alias/fuzzy chain.
+        /// </remarks>
+        internal static IGH_ObjectProxy? Resolve(GhJsonComponent component, out bool unresolvedIdentity)
+        {
+            unresolvedIdentity = false;
             IGH_ObjectProxy? proxy = null;
+            var extensions = component.ComponentState?.Extensions;
+
+            var hasExplicitGuid = component.ComponentGuid.HasValue && component.ComponentGuid != Guid.Empty;
 
             // 1. Explicit GUID
-            if (component.ComponentGuid.HasValue && component.ComponentGuid != Guid.Empty)
+            if (hasExplicitGuid)
             {
 #if DEBUG
                 Debug.WriteLine($"[Resolve] Trying GUID: {component.ComponentGuid}");
 #endif
-                proxy = Instances.ComponentServer.EmitObjectProxy(component.ComponentGuid.Value);
+                proxy = EmitProxy(component.ComponentGuid!.Value);
                 if (proxy != null) return proxy;
             }
-
-            // 2. Exact name match
-            if (!string.IsNullOrEmpty(component.Name))
+            else
             {
-#if DEBUG
-                Debug.WriteLine($"[Resolve] Trying exact name: {component.Name}");
-#endif
-                proxy = FindProxyByName(component.Name, component.Library);
-                if (proxy != null) return proxy;
-            }
-
-            // 3. Alias resolution (deterministic, no fuzzy)
-            if (!string.IsNullOrEmpty(component.Name))
-            {
-                var canonical = ComponentNameResolver.ResolveAlias(component.Name);
-                if (canonical != null)
+                // 2. Exact name match
+                if (!string.IsNullOrEmpty(component.Name))
                 {
 #if DEBUG
-                    Debug.WriteLine($"[Resolve] Alias resolved '{component.Name}' → '{canonical}'");
+                    Debug.WriteLine($"[Resolve] Trying exact name: {component.Name}");
 #endif
-                    proxy = FindProxyByName(canonical, component.Library);
+                    proxy = FindProxyByName(component.Name, component.Library);
                     if (proxy != null) return proxy;
+                }
+
+                // 3. Alias resolution (deterministic, no fuzzy)
+                if (!string.IsNullOrEmpty(component.Name))
+                {
+                    var canonical = ComponentNameResolver.ResolveAlias(component.Name);
+                    if (canonical != null)
+                    {
+#if DEBUG
+                        Debug.WriteLine($"[Resolve] Alias resolved '{component.Name}' → '{canonical}'");
+#endif
+                        proxy = FindProxyByName(canonical, component.Library);
+                        if (proxy != null) return proxy;
+                    }
                 }
             }
 
-            // 4. Extension key → GUID (deterministic, via registered handlers)
-            var extensions = component.ComponentState?.Extensions;
+            // 4. Extension key → GUID (deterministic, via registered handlers).
+            // Allowed under strict identity too: a registered extension key is
+            // another explicit identity claim, never a name substitute.
             if (extensions != null)
             {
                 foreach (var key in extensions.Keys)
@@ -176,12 +284,24 @@ namespace GhJSON.Grasshopper.Deserialization
 #if DEBUG
                         Debug.WriteLine($"[Resolve] Extension key '{key}' → GUID {guid.Value}");
 #endif
-                        proxy = Instances.ComponentServer.EmitObjectProxy(guid.Value);
+                        proxy = EmitProxy(guid.Value);
                         if (proxy != null) return proxy;
                     }
                 }
+            }
 
-                // 5. Extension key → handler's canonical name → fuzzy match
+            if (hasExplicitGuid)
+            {
+                // Strict identity: every explicit-GUID path missed, so the
+                // plugin that serves this type is absent. Name substitution
+                // would corrupt semantics by creating a different component.
+                unresolvedIdentity = true;
+                return null;
+            }
+
+            // 5. Extension key → handler's canonical name → fuzzy match
+            if (extensions != null)
+            {
                 foreach (var key in extensions.Keys)
                 {
                     var handlerName = ObjectHandlerRegistry.ResolveExtensionKeyToComponentName(key);
@@ -206,6 +326,30 @@ namespace GhJSON.Grasshopper.Deserialization
             }
 
             return proxy;
+        }
+
+        /// <summary>
+        /// Finds which extension key's canonical GUID produced
+        /// <paramref name="proxy"/> — the identity claim the fallback path
+        /// used. Falls back to the extension list's first key when the lookup
+        /// cannot pinpoint one.
+        /// </summary>
+        private static string ResolveFallbackClaim(GhJsonComponent component, IGH_ObjectProxy proxy)
+        {
+            var extensions = component.ComponentState?.Extensions;
+            if (extensions != null)
+            {
+                foreach (var key in extensions.Keys)
+                {
+                    var guid = ObjectHandlerRegistry.ResolveExtensionKeyToGuid(key);
+                    if (guid.HasValue && guid.Value == proxy.Guid)
+                    {
+                        return key;
+                    }
+                }
+            }
+
+            return "extension";
         }
 
         /// <summary>

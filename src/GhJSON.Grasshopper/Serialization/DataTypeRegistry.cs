@@ -199,6 +199,12 @@ namespace GhJSON.Grasshopper.Serialization
             Register(new NumberSerializer());
             Register(new IntegerSerializer());
             Register(new BooleanSerializer());
+            Register(new DateTimeSerializer());
+            Register(new GuidSerializer());
+            Register(new CharSerializer());
+            Register(new CultureSerializer());
+            Register(new ComplexSerializer());
+            Register(new PathSerializer());
 
             // Geometric types
             Register(new ColorSerializer());
@@ -211,6 +217,9 @@ namespace GhJSON.Grasshopper.Serialization
             Register(new BoxSerializer());
             Register(new RectangleSerializer());
             Register(new IntervalSerializer());
+            Register(new Interval2dSerializer());
+            Register(new TransformSerializer());
+            Register(new MatrixSerializer());
             Register(new BoundsSerializer());
         }
     }

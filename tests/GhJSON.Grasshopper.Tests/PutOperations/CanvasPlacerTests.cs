@@ -15,9 +15,12 @@
  * limitations under the License.
  */
 
+using System.Collections.Generic;
 using GhJSON.Core;
 using GhJSON.Core.SchemaModels;
+using GhJSON.Grasshopper.Diagnostics;
 using GhJSON.Grasshopper.PutOperations;
+using Grasshopper.Kernel;
 using Xunit;
 
 namespace GhJSON.Grasshopper.Tests.PutOperations
@@ -94,6 +97,101 @@ namespace GhJSON.Grasshopper.Tests.PutOperations
             Assert.True(options.CreateConnections);
             Assert.True(options.CreateGroups);
             Assert.True(options.RegenerateInstanceGuids);
+        }
+
+        // ─────────────── connection.unresolved diagnostics ───────────────
+
+        [Fact]
+        public void CreateConnection_UndeclaredEndpointIds_EmitsUnresolvedDiagnostic()
+        {
+            var document = new GhJsonDocument(
+                schema: GhJson.CurrentVersion,
+                metadata: null,
+                components: new[] { new GhJsonComponent { Name = "A", Id = 1 } },
+                connections: null,
+                groups: null);
+            var connection = new GhJsonConnection
+            {
+                From = new GhJsonConnectionEndpoint { Id = 1, ParamName = "Out" },
+                To = new GhJsonConnectionEndpoint { Id = 99, ParamName = "In" },
+            };
+            var result = new PutResult();
+
+            var created = CanvasPlacer.CreateConnection(
+                connection,
+                new Dictionary<int, IGH_DocumentObject>(),
+                document,
+                result);
+
+            Assert.False(created);
+            var diagnostic = Assert.Single(result.Diagnostics);
+            Assert.Equal(GhJsonDiagnosticSeverity.Warning, diagnostic.Severity);
+            Assert.Equal("connection.unresolved", diagnostic.Code);
+            Assert.Contains("target id 99 is not declared in the document", diagnostic.Message);
+            // Warning-severity diagnostics mirror into the prose Warnings list.
+            Assert.Single(result.Warnings);
+        }
+
+        [Fact]
+        public void CreateConnection_DeclaredButUnplacedEndpoint_NamesComponent()
+        {
+            var document = new GhJsonDocument(
+                schema: GhJson.CurrentVersion,
+                metadata: null,
+                components: new[]
+                {
+                    new GhJsonComponent { Name = "A", Id = 1 },
+                    new GhJsonComponent { Name = "B", Id = 2 },
+                },
+                connections: null,
+                groups: null);
+            var connection = new GhJsonConnection
+            {
+                From = new GhJsonConnectionEndpoint { Id = 1, ParamName = "Out" },
+                To = new GhJsonConnectionEndpoint { Id = 2, ParamName = "In" },
+            };
+            var result = new PutResult();
+
+            var created = CanvasPlacer.CreateConnection(
+                connection,
+                new Dictionary<int, IGH_DocumentObject>(),
+                document,
+                result);
+
+            Assert.False(created);
+            var diagnostic = Assert.Single(result.Diagnostics);
+            Assert.Equal("connection.unresolved", diagnostic.Code);
+            Assert.Contains("component 'A' was not placed", diagnostic.Message);
+            Assert.Contains("component 'B' was not placed", diagnostic.Message);
+        }
+
+        [Fact]
+        public void CreateConnection_BoundaryConnection_ReportsOtherPageEndpoint()
+        {
+            var document = new GhJsonDocument(
+                schema: GhJson.CurrentVersion,
+                metadata: null,
+                components: new[] { new GhJsonComponent { Name = "A", Id = 1 } },
+                connections: null,
+                groups: null);
+            var connection = new GhJsonConnection
+            {
+                From = new GhJsonConnectionEndpoint { Id = 1, ParamName = "Out" },
+                To = new GhJsonConnectionEndpoint { Id = 42, ParamName = "In" },
+                Boundary = true,
+            };
+            var result = new PutResult();
+
+            var created = CanvasPlacer.CreateConnection(
+                connection,
+                new Dictionary<int, IGH_DocumentObject>(),
+                document,
+                result);
+
+            Assert.False(created);
+            var diagnostic = Assert.Single(result.Diagnostics);
+            Assert.Equal("connection.unresolved", diagnostic.Code);
+            Assert.Contains("boundary connection", diagnostic.Message);
         }
     }
 }

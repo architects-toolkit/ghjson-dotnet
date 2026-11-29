@@ -109,8 +109,35 @@ if (GhJson.ValidatePatch(patchJson).IsValid)
 
 - **Canvas Query (`Get` / `CanvasSelector`)** — Filter canvas objects by selection, instance GUIDs, viewport bounds, component type, category (`+Maths`, `-Script`), attributes (`error`, `warning`, `selected`, `enabled`, `previewon`), and upstream/downstream connection depth.
 - **Canvas Placement (`Put`)** — Instantiate components, restore state and internalized values, wire connections, create groups, and update existing components in place by `instanceGuid` with single-step Grasshopper undo.
-- **Prefixed Data Type Serializers** — 15 built-in `prefix:value` serializers (`text:`, `number:`, `integer:`, `boolean:`, `argb:`, `pointXYZ:`, `vectorXYZ:`, `line2p:`, `planeOXY:`, `circleCNRS:`, `arc3P:`, `boxOXY:`, `rectangleCXY:`, `interval:`, `bounds:`), extensible via `DataTypeRegistry.Register()`.
-- **Component State & Extension Handlers** — Built-in handlers for Number Slider (`gh.numberslider`), Panel (`gh.panel`), Scribble (`gh.scribble`), Value List (`gh.valuelist`), Button (`gh.button`), Boolean Toggle (`gh.toggle`), Colour Swatch (`gh.colourswatch`), C# / Python 3 / IronPython / GhPython / VB Script components, and SmartHopper state (`smarthopper.state`), plus 9 universal core handlers (identification, pivot, selection, lock, preview, runtime messages, parameter I/O, modifiers, and internalized data). Extensible via `ObjectHandlerRegistry.Register()`.
+- **Prefixed Data Type Serializers** — 24 built-in `prefix:value` serializers (`text:`, `number:`, `integer:`, `boolean:`, `datetime:`, `guid:`, `char:`, `culture:`, `complex:`, `path:`, `argb:`, `pointXYZ:`, `vectorXYZ:`, `line2p:`, `planeOXY:`, `circleCNRS:`, `arc3P:`, `boxOXY:`, `rectangleCXY:`, `interval:`, `interval2d:`, `transform:`, `matrix:`, `bounds:`), extensible via `DataTypeRegistry.Register()`.
+- **Component State & Extension Handlers** — Built-in handlers for Number Slider (`gh.numberslider`), Panel (`gh.panel`), Scribble (`gh.scribble`), Value List (`gh.valuelist`), Button (`gh.button`), Boolean Toggle (`gh.toggle`), Colour Swatch (`gh.colourswatch`), Gene Pool (`gh.genepool`), Galapagos (`gh.galapagos`), Colour Wheel, Gradient, Path Mapper, Graph Mapper (all 11 native `IGH_Graph` types via native-archive `parameters`), Clusters (`gh.cluster` — nested documents with cluster-hook wiring), and C# / Python 3 / IronPython / GhPython / VB / legacy script components, plus 9 universal core handlers (identification, pivot, selection, lock, preview, runtime messages, parameter I/O, modifiers, and internalized data). Extensible via `ObjectHandlerRegistry.Register()`.
+- **Variable-parameter components** — Grow-before-wire reconciliation for `IGH_VariableParameterComponent` (Merge, Entwine, Stream Filter, Pick'n'Choose, script IO, …): declared parameter shapes are applied before connections are restored, so variable components keep their exact port signature.
+- **Serialization coverage audit** — `serializationQuality` reports per-component coverage (`Dedicated` / `Partial` / `Uncovered` / `NotAssessed`) and `metadata.unresolvedDependencies` marks components that need missing plugins — no silent substitutions.
+
+### Third-party plugin compatibility
+
+Plugin state is captured through dedicated `plugin.topic` extensions, verified
+generic-state contracts, or the baseline path when a plugin persists nothing
+custom. All plugins below were tested against real installations (reflection
+probe of every `GH_DocumentObject` for persisted state, plus live-canvas
+round-trips for the flagged families) — full survey and verdict rationale in
+[`ghjson-spec/docs/gap-analysis.md`](https://github.com/architects-toolkit/ghjson-spec/blob/main/docs/gap-analysis.md)
+§5.
+
+| Plugin | Coverage |
+|---|---|
+| **Ladybug Tools / Honeybee / Dragonfly / Fairyfly** | `gh.ghpython` — exact user-object identity when installed; GhPython fallback or `component.unresolved-identity` when not. *Live round-trip verified.* |
+| **Karamba3D** | `karamba.state` — menu/unit/widget state via archive-delta projection (~120 component types). *Live-verified.* |
+| **Wallacei** | `wallacei.solver` — Wallacei X engine run-state via archive projection; Analytics `.ghuser` via user-object path. *Live-verified.* |
+| **Octopus** | `octopus.solver` — solver state surface. *Unit + reflection verified.* |
+| **Metahopper** | `metahopper.selection` + generic-state contracts. *Unit + reflection verified.* |
+| **Urbano** | `urbano.state`. *Unit + reflection verified.* |
+| **Human** | `human.valuelist` + generic-state contracts. *Unit + reflection verified.* |
+| **HumanUI** | `gh.generic.state` contracts (`SaveElementState` excluded — session-local references). |
+| **LunchBox / LunchBoxML** | `gh.generic.state` contracts. |
+| **Weaverbird** | `gh.generic.state` late-bound contract (SubD `DynamicPreview`). |
+| **Kangaroo2, Pufferfish, Elefront, Docofossor, TreeFrog, Biomorpher** | **Verified stateless** — no document-object `Write`/`Read`; fully port-driven, round-trips through baseline machinery. |
+| **Ironbug (OpenStudio HVAC)** | `ironbug.state` — archive-delta projection of the persisted surface (`DataFieldSetType`, `_dupNum`, `_outputFrequency`, zone/branch flags); `ObjParams`/`OutputParams` inputs reconcile via the components' own field APIs (their `CreateParameter` is dead). *Unit-tested on verified-surface doubles.* |
 
 ## Documentation
 

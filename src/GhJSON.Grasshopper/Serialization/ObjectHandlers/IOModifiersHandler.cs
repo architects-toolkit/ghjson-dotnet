@@ -59,11 +59,15 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
             }
             else if (obj is IGH_Param param)
             {
-                // List is guaranteed to exist by orchestrator - find or create settings for this param
-                var settings = component.OutputSettings.FirstOrDefault(s => s.ParameterName == param.Name);
+                // List is guaranteed to exist by orchestrator - find or create settings for
+                // this param. The key is the same one IOIdentificationHandler emits
+                // (param_{guid} fallback for unnamed params) or the lookup misses and
+                // produces a duplicated settings entry.
+                var settingsKey = IOIdentificationHandler.ParameterSettingsName(param);
+                var settings = component.OutputSettings.FirstOrDefault(s => s.ParameterName == settingsKey);
                 if (settings == null)
                 {
-                    settings = new GhJsonParameterSettings { ParameterName = param.Name };
+                    settings = new GhJsonParameterSettings { ParameterName = settingsKey };
                     component.OutputSettings.Add(settings);
                 }
 
@@ -74,17 +78,25 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
         /// <inheritdoc/>
         public void Deserialize(GhJsonComponent component, IGH_DocumentObject obj)
         {
-            if (obj is IGH_Component comp)
+            if (obj is IGH_Component)
             {
-                DeserializeModifiers(component.InputSettings, comp.Params.Input);
-                DeserializeModifiers(component.OutputSettings, comp.Params.Output);
+                // Settings bind through the shared ParameterBinding seam: variable
+                // parameter sides pair positionally after maintenance, ordinary
+                // sides bind by unique exact name.
+                foreach (var side in new[] { GH_ParameterSide.Input, GH_ParameterSide.Output })
+                {
+                    foreach (var (paramSettings, param) in HandlerExecutionContext.BindParameters(component, obj, side))
+                    {
+                        DeserializeParamModifiers(paramSettings, param);
+                    }
+                }
             }
             else if (obj is IGH_Param param)
             {
-                var settings = component.OutputSettings?.FirstOrDefault(s => s.ParameterName == param.Name);
-                if (settings != null)
+                var pairs = ParameterBinding.Bind(component.OutputSettings, new[] { param }, ordered: false);
+                foreach (var (paramSettings, boundParam) in pairs)
                 {
-                    DeserializeParamModifiers(settings, param);
+                    DeserializeParamModifiers(paramSettings, boundParam);
                 }
             }
         }
@@ -113,6 +125,12 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
             if (param.DataMapping != GH_DataMapping.None)
             {
                 settings.DataMapping = param.DataMapping.ToString().ToLowerInvariant();
+            }
+
+            // Wire display mode (default/faint/hidden)
+            if (param.WireDisplay != GH_ParamWireDisplay.@default)
+            {
+                settings.WireDisplay = param.WireDisplay.ToString().ToLowerInvariant();
             }
 
             // Simplify
@@ -196,38 +214,6 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
             }
         }
 
-        private static void DeserializeModifiers(
-            List<GhJsonParameterSettings>? settings,
-            IList<IGH_Param> parameters)
-        {
-            if (settings == null || parameters == null)
-            {
-                return;
-            }
-
-            foreach (var paramSettings in settings)
-            {
-                var param = FindParameter(parameters, paramSettings.ParameterName);
-                if (param != null)
-                {
-                    DeserializeParamModifiers(paramSettings, param);
-                }
-            }
-        }
-
-        private static IGH_Param? FindParameter(IList<IGH_Param> parameters, string name)
-        {
-            foreach (var param in parameters)
-            {
-                if (param.Name == name)
-                {
-                    return param;
-                }
-            }
-
-            return null;
-        }
-
         private static void DeserializeParamModifiers(GhJsonParameterSettings settings, IGH_Param param)
         {
             // Data mapping
@@ -249,6 +235,13 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
             if (settings.IsReversed == true)
             {
                 param.Reverse = true;
+            }
+
+            // Wire display mode (default/faint/hidden)
+            if (!string.IsNullOrEmpty(settings.WireDisplay) &&
+                System.Enum.TryParse<GH_ParamWireDisplay>(settings.WireDisplay, ignoreCase: true, out var wireDisplay))
+            {
+                param.WireDisplay = wireDisplay;
             }
 
             // Reparameterize - available on Param_Curve and Param_Surface

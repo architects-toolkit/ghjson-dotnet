@@ -30,7 +30,7 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
     {
         public int Priority => 100;
 
-        public string? SchemaExtensionUrl => null;
+        public virtual string? SchemaExtensionUrl => null;
 
         public abstract string ExtensionKey { get; }
 

@@ -23,7 +23,9 @@ namespace GhJSON.Core.NameResolution
     /// <summary>
     /// Central registry for Rhino 8 script component metadata.
     /// Provides known component GUIDs, display names, and language keys
-    /// for C#, Python 3, IronPython 2, and VB Script components.
+    /// for C#, Python 3, IronPython 2, and VB Script components, including
+    /// the superseded classic .NET script editor variants that still appear
+    /// in legacy definitions.
     /// </summary>
     public static class ScriptComponentRegistry
     {
@@ -48,6 +50,41 @@ namespace GhJSON.Core.NameResolution
         public static readonly Guid VB = new Guid("079bd9bd-54a0-41d4-98af-db999015f63d");
 
         /// <summary>
+        /// Component GUID for the superseded VB Script variant
+        /// (<c>Component_VBNET_Script_OBSOLETE</c>) that holds the same
+        /// ScriptSource object in a private field. Found in definitions saved
+        /// with early Rhino 8 builds.
+        /// </summary>
+        public static readonly Guid VBObsolete = new Guid("1e9e08fc-c31e-49eb-a36c-90de5e62e5f5");
+
+        /// <summary>
+        /// Component GUID for the hidden classic C# Script component
+        /// (<c>Component_CSNET_Script</c>) — the pre-Rhino-8 C# editor still
+        /// shipped for backward compatibility.
+        /// </summary>
+        public static readonly Guid CSharpClassic = new Guid("a9a8ebd2-fff5-4c44-a8f5-739736d129ba");
+
+        /// <summary>
+        /// Component GUID for the superseded classic C# Script variant
+        /// (<c>Component_CSNET_Script_OBSOLETE</c>).
+        /// </summary>
+        public static readonly Guid CSharpClassicObsolete = new Guid("f5e3456b-dcfc-4faa-ac4e-7804cb75ee6d");
+
+        /// <summary>
+        /// Component GUID for the legacy C# Script component
+        /// (<c>ComponentLegacyCsScript</c>) whose source lives in a
+        /// <c>ScriptUserData</c> object with public fields.
+        /// </summary>
+        public static readonly Guid LegacyCSharp = new Guid("88c3f2b5-27f7-48a2-9528-1397fad62b93");
+
+        /// <summary>
+        /// Component GUID for the legacy VB Script component
+        /// (<c>ComponentLegacyVbScript</c>) — same ScriptUserData surface as
+        /// <see cref="LegacyCSharp"/>.
+        /// </summary>
+        public static readonly Guid LegacyVB = new Guid("fb6aba99-fead-4e42-b5d8-c6de5ff90ea6");
+
+        /// <summary>
         /// All known script component GUIDs.
         /// </summary>
         public static readonly HashSet<Guid> AllGuids = new()
@@ -56,6 +93,11 @@ namespace GhJSON.Core.NameResolution
             IronPython2,
             CSharp,
             VB,
+            VBObsolete,
+            CSharpClassic,
+            CSharpClassicObsolete,
+            LegacyCSharp,
+            LegacyVB,
         };
 
         /// <summary>

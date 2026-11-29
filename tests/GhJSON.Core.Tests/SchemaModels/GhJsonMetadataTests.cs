@@ -95,6 +95,58 @@ namespace GhJSON.Core.Tests.SchemaModels
         }
 
         [Fact]
+        public void Metadata_SupportsUnresolvedDependencies()
+        {
+            var guid = Guid.NewGuid();
+            var metadata = GhJson.CreateMetadataProperty();
+            metadata.UnresolvedDependencies = new List<GhJsonUnresolvedDependency>
+            {
+                new GhJsonUnresolvedDependency
+                {
+                    ComponentGuid = guid,
+                    Name = "My Plugin Component",
+                    Source = GhJsonUnresolvedDependency.SourceUnresolved
+                }
+            };
+
+            var marker = Assert.Single(metadata.UnresolvedDependencies);
+            Assert.Equal(guid, marker.ComponentGuid);
+            Assert.Equal("My Plugin Component", marker.Name);
+            Assert.Equal("unresolved", marker.Source);
+        }
+
+        [Fact]
+        public void Metadata_UnresolvedDependencies_RoundTripsThroughJson()
+        {
+            var guid = Guid.NewGuid();
+            var doc = GhJson.CreateDocumentBuilder()
+                .AddComponent(new GhJsonComponent { Name = "Addition", Id = 1 })
+                .WithMetadata(new GhJsonMetadata
+                {
+                    UnresolvedDependencies = new List<GhJsonUnresolvedDependency>
+                    {
+                        new GhJsonUnresolvedDependency
+                        {
+                            ComponentGuid = guid,
+                            Name = "Widget",
+                            Source = GhJsonUnresolvedDependency.SourceUserObject
+                        }
+                    }
+                })
+                .Build();
+
+            var json = GhJson.ToJson(doc);
+            Assert.Contains("\"unresolvedDependencies\"", json);
+            Assert.Contains(guid.ToString(), json, StringComparison.OrdinalIgnoreCase);
+
+            var parsed = GhJson.FromJson(json);
+            var marker = Assert.Single(parsed.Metadata!.UnresolvedDependencies!);
+            Assert.Equal(guid, marker.ComponentGuid);
+            Assert.Equal("Widget", marker.Name);
+            Assert.Equal("userobject", marker.Source);
+        }
+
+        [Fact]
         public void Metadata_SupportsCounts()
         {
             var metadata = GhJson.CreateMetadataProperty();

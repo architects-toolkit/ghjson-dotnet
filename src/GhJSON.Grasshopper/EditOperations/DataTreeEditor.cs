@@ -364,27 +364,23 @@ namespace GhJSON.Grasshopper.EditOperations
                 return false;
             }
 
-            object? value;
-            try
+            var result = GhJsonValueCodec.Decode(encoded);
+            switch (result.Kind)
             {
-                value = DataTypeRegistry.Deserialize(encoded);
+                case GhJsonValueKind.Value when result.Value is string text:
+                    decoded = text;
+                    return true;
+                case GhJsonValueKind.Value:
+                    error = $"Edit '{raw}': panels store text; use 'text:…' (got '{encoded}').";
+                    return false;
+                case GhJsonValueKind.Null:
+                case GhJsonValueKind.DeclaredLoss:
+                    error = $"Edit '{raw}': marker value '{encoded}' cannot be written by an edit; use a 'text:' value or delete the item explicitly.";
+                    return false;
+                default:
+                    error = $"Edit '{raw}': invalid encoded value '{encoded}' ({result.Detail}).";
+                    return false;
             }
-            catch (Exception ex)
-            {
-                error = $"Edit '{raw}': invalid encoded value '{encoded}' ({ex.Message}).";
-                return false;
-            }
-
-            if (value is not string text)
-            {
-                error = value == null
-                    ? $"Edit '{raw}': unrecognized encoding '{encoded}'. Panels store text; use 'text:…'."
-                    : $"Edit '{raw}': panels store text; use 'text:…' (got '{encoded}').";
-                return false;
-            }
-
-            decoded = text;
-            return true;
         }
 
         private static bool TryDecodeGoo(IReadOnlyList<string> values, Type gooType, IGH_Param param, string raw, out object? goo, out string error)
@@ -402,27 +398,24 @@ namespace GhJSON.Grasshopper.EditOperations
                 return false;
             }
 
-            object? decoded;
-            try
+            var decoded = GhJsonValueCodec.Decode(encoded);
+            switch (decoded.Kind)
             {
-                decoded = DataTypeRegistry.Deserialize(encoded);
-            }
-            catch (Exception ex)
-            {
-                error = $"Edit '{raw}': invalid encoded value '{encoded}' ({ex.Message}).";
-                return false;
-            }
-
-            if (decoded == null)
-            {
-                error = $"Edit '{raw}': unrecognized data-type encoding '{encoded}'. Use a GhJSON prefixed value (text:, number:, integer:, boolean:, pointXYZ:, vectorXYZ:, line2p:, planeOXY:, circleCNRS:, arc3P:, boxOXY:, rectangleCXY:, interval:, bounds:, argb:).";
-                return false;
+                case GhJsonValueKind.Value:
+                    break;
+                case GhJsonValueKind.Null:
+                case GhJsonValueKind.DeclaredLoss:
+                    error = $"Edit '{raw}': marker value '{encoded}' cannot be written by an edit; use a GhJSON prefixed value or delete the item explicitly.";
+                    return false;
+                default:
+                    error = $"Edit '{raw}': invalid encoded value '{encoded}' ({decoded.Detail}).";
+                    return false;
             }
 
-            goo = GooFactory.Create(gooType, decoded);
+            goo = GooFactory.Create(gooType, decoded.Value);
             if (goo == null)
             {
-                error = $"Edit '{raw}': value of type '{decoded.GetType().Name}' cannot be stored in '{param.NickName}' ({gooType.Name}).";
+                error = $"Edit '{raw}': value of type '{decoded.Value?.GetType().Name}' cannot be stored in '{param.NickName}' ({gooType.Name}).";
                 return false;
             }
 

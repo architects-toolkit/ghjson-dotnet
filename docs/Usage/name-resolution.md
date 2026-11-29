@@ -99,7 +99,7 @@ See `ParameterNameResolver.cs` for the full list.
 
 Name resolution is automatically applied as a fallback during deserialization:
 
-- **Component instantiation** (`ComponentInstantiator`): When a component name doesn't match any registered Grasshopper component exactly, fuzzy resolution is attempted before failing.
+- **Component instantiation** (`ComponentInstantiator`): When a component name doesn't match any registered Grasshopper component exactly, fuzzy resolution is attempted before failing — **but only for components that do not declare `componentGuid`**. A present `componentGuid` is an assertion of type identity: if no registered proxy serves it, instantiation stops with a `component.unresolved-identity` diagnostic instead of substituting a name-matched component. The single sanctioned exception is the registered `componentState.extensions` keys, which are explicit identity claims: when the declared GUID is unserved but an extension's canonical component-type GUID resolves (e.g. `gh.ghpython` → `ZuiPythonComponent`), the component is placed through that base type and a `component.identity-fallback` warning is reported — so a missing Ladybug user object still rebuilds as a working GhPython component when GhPython itself is installed.
 - **Connection wiring** (`CanvasPlacer`): When a parameter name in a connection endpoint doesn't match any parameter on the target component exactly, fuzzy resolution is attempted.
 
-This means GhJSON documents with informal names like `"slider"` or slight typos like `"Addtion"` will still deserialize correctly when placed on the canvas via `GhJsonGrasshopper.Put()`.
+This means GhJSON documents with informal names like `"slider"` or slight typos like `"Addtion"` will still deserialize correctly when placed on the canvas via `GhJsonGrasshopper.Put()`, while captured documents (which carry real `componentGuid` values) can never silently place a different component type when the serving plugin is missing.

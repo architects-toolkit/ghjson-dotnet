@@ -17,15 +17,20 @@
 
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using GhJSON.Core.NameResolution;
 using GhJSON.Core.SchemaModels;
-using GhJSON.Grasshopper.Shared;
 
 using Grasshopper.Kernel;
 
 namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
 {
+    /// <summary>
+    /// Handler for the Rhino 8 VB Script component and its superseded
+    /// <c>Component_VBNET_Script_OBSOLETE</c> variant. Both carry a
+    /// <c>ScriptComponents.ScriptSource</c> object — the current component
+    /// exposes it as a public property, the obsolete one as a private
+    /// <c>m_script</c> field — captured under the <c>gh.vbscript</c> extension.
+    /// </summary>
     internal sealed class VBScriptHandler : BaseScriptHandler
     {
         public override string ExtensionKey => "gh.vbscript";
@@ -33,6 +38,14 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
         public override Guid ComponentGuid => ScriptComponentRegistry.VB;
 
         public override string ComponentName => "VB Script";
+
+        /// <inheritdoc/>
+        public override bool CanHandle(IGH_DocumentObject obj)
+        {
+            return obj is IGH_Component comp &&
+                   (comp.ComponentGuid == ScriptComponentRegistry.VB ||
+                    comp.ComponentGuid == ScriptComponentRegistry.VBObsolete);
+        }
 
         public override void Serialize(IGH_DocumentObject obj, GhJsonComponent component)
         {
@@ -44,7 +57,7 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
             component.ComponentState ??= new GhJsonComponentState();
             component.ComponentState.Extensions ??= new Dictionary<string, object>();
 
-            var vbCode = ExtractVBScriptCode(scriptComp);
+            var vbCode = ScriptSourceSections.ExtractSections(scriptComp);
             if (vbCode == null)
             {
                 return;
@@ -75,110 +88,12 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
 
             if (data.TryGetValue("vbCode", out var vbCodeObj) && vbCodeObj is Dictionary<string, object> vbCode)
             {
-                ApplyVBScriptCode(scriptComp, vbCode);
+                ScriptSourceSections.ApplySections(scriptComp, vbCode);
             }
 
             if (data.TryGetValue("showStandardOutput", out var showObj) && bool.TryParse(showObj?.ToString(), out var desired))
             {
                 TryApplyUsingStandardOutputParam(scriptComp, desired);
-            }
-        }
-
-        private static Dictionary<string, object>? ExtractVBScriptCode(IGH_Component component)
-        {
-            try
-            {
-                var componentType = component.GetType();
-                var scriptSourceProp = ReflectionCache.GetProperty(componentType, "ScriptSource");
-                if (scriptSourceProp == null || !scriptSourceProp.CanRead)
-                {
-                    return null;
-                }
-
-                var scriptSourceObj = scriptSourceProp.GetValue(component);
-                if (scriptSourceObj == null)
-                {
-                    return null;
-                }
-
-                var scriptSourceType = scriptSourceObj.GetType();
-                var usingCodeProp = ReflectionCache.GetProperty(scriptSourceType, "UsingCode");
-                var scriptCodeProp = ReflectionCache.GetProperty(scriptSourceType, "ScriptCode");
-                var additionalCodeProp = ReflectionCache.GetProperty(scriptSourceType, "AdditionalCode");
-
-                var vbCode = new Dictionary<string, object>();
-
-                var imports = usingCodeProp?.GetValue(scriptSourceObj) as string;
-                if (!string.IsNullOrEmpty(imports))
-                {
-                    vbCode["imports"] = imports;
-                }
-
-                var script = scriptCodeProp?.GetValue(scriptSourceObj) as string;
-                if (!string.IsNullOrEmpty(script))
-                {
-                    vbCode["script"] = script;
-                }
-
-                var additional = additionalCodeProp?.GetValue(scriptSourceObj) as string;
-                if (!string.IsNullOrEmpty(additional))
-                {
-                    vbCode["additional"] = additional;
-                }
-
-                return vbCode.Count > 0 ? vbCode : null;
-            }
-            catch (Exception ex)
-            {
-#if DEBUG
-                Debug.WriteLine($"[VBScriptHandler] Error extracting VB script code: {ex.Message}");
-#endif
-                return null;
-            }
-        }
-
-        private static void ApplyVBScriptCode(IGH_Component component, Dictionary<string, object> vbCode)
-        {
-            try
-            {
-                var compType = component.GetType();
-                var scriptSourceProp = ReflectionCache.GetProperty(compType, "ScriptSource");
-                if (scriptSourceProp == null || !scriptSourceProp.CanRead)
-                {
-                    return;
-                }
-
-                var scriptSourceObj = scriptSourceProp.GetValue(component);
-                if (scriptSourceObj == null)
-                {
-                    return;
-                }
-
-                var scriptSourceType = scriptSourceObj.GetType();
-                var usingCodeProp = ReflectionCache.GetProperty(scriptSourceType, "UsingCode");
-                var scriptCodeProp = ReflectionCache.GetProperty(scriptSourceType, "ScriptCode");
-                var additionalCodeProp = ReflectionCache.GetProperty(scriptSourceType, "AdditionalCode");
-
-                if (usingCodeProp != null && usingCodeProp.CanWrite && vbCode.TryGetValue("imports", out var importsObj))
-                {
-                    usingCodeProp.SetValue(scriptSourceObj, importsObj?.ToString());
-                }
-
-                if (scriptCodeProp != null && scriptCodeProp.CanWrite && vbCode.TryGetValue("script", out var scriptObj))
-                {
-                    scriptCodeProp.SetValue(scriptSourceObj, scriptObj?.ToString());
-                }
-
-                if (additionalCodeProp != null && additionalCodeProp.CanWrite && vbCode.TryGetValue("additional", out var additionalObj))
-                {
-                    additionalCodeProp.SetValue(scriptSourceObj, additionalObj?.ToString());
-                }
-            }
-            catch (Exception ex)
-            {
-#if DEBUG
-                Debug.WriteLine($"[VBScriptHandler] Error applying VB script code: {ex.Message}");
-#endif
             }
         }
     }

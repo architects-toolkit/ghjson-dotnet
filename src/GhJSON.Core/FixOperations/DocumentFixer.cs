@@ -309,8 +309,13 @@ namespace GhJSON.Core.FixOperations
 					.Where(c => c.Id.HasValue)
 					.Select(c => c.Id!.Value));
 
+			// Boundary connections legitimately reference component ids outside
+			// this document (they cross a page boundary) — the validator reports
+			// them as informational and PageJoiner preserves them, so fix must
+			// never treat them as invalid.
 			var invalidConnections = connections
-				.Where(c => !validIds.Contains(c.From.Id) || !validIds.Contains(c.To.Id))
+				.Where(c => c.Boundary != true &&
+					(!validIds.Contains(c.From.Id) || !validIds.Contains(c.To.Id)))
 				.ToList();
 
 			foreach (var conn in invalidConnections)

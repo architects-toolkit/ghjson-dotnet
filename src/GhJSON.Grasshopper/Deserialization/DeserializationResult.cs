@@ -17,6 +17,7 @@
 
 using System;
 using System.Collections.Generic;
+using GhJSON.Grasshopper.Diagnostics;
 using Grasshopper.Kernel;
 
 namespace GhJSON.Grasshopper.Deserialization
@@ -47,9 +48,18 @@ namespace GhJSON.Grasshopper.Deserialization
         public List<string> FailedComponents { get; set; } = new List<string>();
 
         /// <summary>
-        /// Gets or sets the list of warning messages.
+        /// Gets or sets the list of warning messages. Compatibility projection of
+        /// <see cref="Diagnostics"/>: warning- and error-severity diagnostic
+        /// messages appear here in emission order.
         /// </summary>
         public List<string> Warnings { get; set; } = new List<string>();
+
+        /// <summary>
+        /// Gets or sets the typed diagnostics generated while instantiating and
+        /// configuring the objects. Diagnostics already persisted on the source
+        /// document are never replayed.
+        /// </summary>
+        public List<GhJsonOperationDiagnostic> Diagnostics { get; set; } = new List<GhJsonOperationDiagnostic>();
 
         /// <summary>
         /// Gets or sets the error message if deserialization failed.

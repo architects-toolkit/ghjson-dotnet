@@ -120,6 +120,13 @@ namespace GhJSON.Core.SchemaModels
         public bool? IsUnitized { get; set; }
 
         /// <summary>
+        /// Gets or sets the wire display mode of the parameter (default, faint, hidden).
+        /// Controls how wires attached to the parameter are drawn.
+        /// </summary>
+        [JsonProperty("wireDisplay", NullValueHandling = NullValueHandling.Ignore)]
+        public string? WireDisplay { get; set; }
+
+        /// <summary>
         /// Gets or sets the internalized data for the parameter.
         /// Uses the internalizedDataTree format from the schema.
         /// </summary>

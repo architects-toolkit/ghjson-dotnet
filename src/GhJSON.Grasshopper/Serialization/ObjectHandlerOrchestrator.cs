@@ -21,6 +21,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Reflection;
 using GhJSON.Core.SchemaModels;
+using GhJSON.Grasshopper.Diagnostics;
 using GhJSON.Grasshopper.GetOperations;
 using Grasshopper.Kernel;
 
@@ -172,18 +173,24 @@ namespace GhJSON.Grasshopper.Serialization
         /// A throwing handler is contained per-component: the failure is recorded on
         /// <see cref="GhJsonComponent.Errors"/> and the remaining handlers still run, so a
         /// single misbehaving handler cannot abort the whole-document deserialization.
+        /// The returned diagnostics are newly generated during this pass only — warnings
+        /// and errors already persisted on the component are never replayed.
         /// </remarks>
         /// <param name="component">The component to deserialize.</param>
         /// <param name="obj">The document object to configure.</param>
-        public static void Deserialize(GhJsonComponent component, IGH_DocumentObject obj)
+        /// <returns>The typed diagnostics produced while applying handlers.</returns>
+        public static List<GhJsonOperationDiagnostic> Deserialize(GhJsonComponent component, IGH_DocumentObject obj)
         {
 #if DEBUG
             Debug.WriteLine($"[ObjectHandlerOrchestrator.Deserialize] Deserializing component: {component.Name}, TargetType: {obj?.GetType().Name}");
 #endif
 
+            using var context = HandlerExecutionContext.Begin(component, obj);
             var handlerCount = 0;
             foreach (var handler in ObjectHandlerRegistry.GetAll())
             {
+                var warningCount = component.Warnings?.Count ?? 0;
+                var errorCount = component.Errors?.Count ?? 0;
                 try
                 {
                     if (handler.CanHandle(component))
@@ -196,11 +203,15 @@ namespace GhJSON.Grasshopper.Serialization
                 {
                     RecordHandlerFailure(component, handler, "deserialization", ex);
                 }
+
+                CaptureProseDiagnostics(context, component, warningCount, errorCount);
             }
 
 #if DEBUG
             Debug.WriteLine($"[ObjectHandlerOrchestrator.Deserialize] Applied {handlerCount} handlers");
 #endif
+
+            return context.Diagnostics;
         }
 
         /// <summary>
@@ -214,10 +225,14 @@ namespace GhJSON.Grasshopper.Serialization
         /// </remarks>
         /// <param name="component">The source GhJSON component definition.</param>
         /// <param name="obj">The placed document object (already in the document).</param>
-        public static void PostPlacement(GhJsonComponent component, IGH_DocumentObject obj)
+        /// <returns>The typed diagnostics produced while applying post-placement handlers.</returns>
+        public static List<GhJsonOperationDiagnostic> PostPlacement(GhJsonComponent component, IGH_DocumentObject obj)
         {
+            using var context = HandlerExecutionContext.Begin(component, obj);
             foreach (var handler in ObjectHandlerRegistry.GetAll())
             {
+                var warningCount = component.Warnings?.Count ?? 0;
+                var errorCount = component.Errors?.Count ?? 0;
                 try
                 {
                     if (handler is IPostPlacementHandler postHandler && handler.CanHandle(component))
@@ -228,6 +243,121 @@ namespace GhJSON.Grasshopper.Serialization
                 catch (Exception ex)
                 {
                     RecordHandlerFailure(component, handler, "post-placement", ex);
+                }
+
+                CaptureProseDiagnostics(context, component, warningCount, errorCount);
+            }
+
+            return context.Diagnostics;
+        }
+
+        /// <summary>
+        /// Rewrites live instance-GUID references stored inside extension
+        /// payloads to document-local component ids. Runs once after a capture
+        /// pass has assigned every component id, dispatching each component to
+        /// the registered <see cref="IDocumentLinkHandler"/> implementations that
+        /// claim it. A throwing handler is contained per-component: the failure
+        /// is recorded on <see cref="GhJsonComponent.Errors"/> and the remaining
+        /// handlers/components still run.
+        /// </summary>
+        /// <param name="components">The captured components.</param>
+        /// <param name="guidToId">Instance GUID → document-local component id.</param>
+        public static void ConvertDocumentLinkGuids(
+            IReadOnlyList<GhJsonComponent> components,
+            IReadOnlyDictionary<Guid, int> guidToId)
+        {
+            foreach (var handler in ObjectHandlerRegistry.GetAll())
+            {
+                if (handler is not IDocumentLinkHandler linkHandler)
+                {
+                    continue;
+                }
+
+                foreach (var component in components)
+                {
+                    try
+                    {
+                        if (handler.CanHandle(component))
+                        {
+                            linkHandler.ConvertLinkGuidsToIds(component, guidToId);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        RecordHandlerFailure(component, handler, "link-id conversion", ex);
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Applies document links for handlers that implement
+        /// <see cref="IDocumentLinkHandler"/>. Must be called after every
+        /// component has been placed so numeric component ids resolve to live
+        /// objects.
+        /// </summary>
+        /// <remarks>
+        /// Like <see cref="Deserialize"/>, a throwing handler is contained
+        /// per-component and recorded on <see cref="GhJsonComponent.Errors"/>.
+        /// </remarks>
+        /// <param name="component">The source GhJSON component definition.</param>
+        /// <param name="obj">The placed document object.</param>
+        /// <param name="idToObject">Document-local component id → placed object.</param>
+        /// <returns>The typed diagnostics produced while resolving links.</returns>
+        public static List<GhJsonOperationDiagnostic> ApplyDocumentLinks(
+            GhJsonComponent component,
+            IGH_DocumentObject obj,
+            IReadOnlyDictionary<int, IGH_DocumentObject> idToObject)
+        {
+            using var context = HandlerExecutionContext.Begin(component, obj);
+            foreach (var handler in ObjectHandlerRegistry.GetAll())
+            {
+                var warningCount = component.Warnings?.Count ?? 0;
+                var errorCount = component.Errors?.Count ?? 0;
+                try
+                {
+                    if (handler is IDocumentLinkHandler linkHandler && handler.CanHandle(component))
+                    {
+                        linkHandler.ApplyDocumentLinks(component, obj, idToObject);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    RecordHandlerFailure(component, handler, "document-link resolution", ex);
+                }
+
+                CaptureProseDiagnostics(context, component, warningCount, errorCount);
+            }
+
+            return context.Diagnostics;
+        }
+
+        /// <summary>
+        /// Converts warning/error entries a handler appended to the component's
+        /// prose lists during its turn into typed diagnostics, so third-party
+        /// handlers keep working through the mutable <see cref="IObjectHandler"/>
+        /// signatures while consumers still get stable codes. Entries that were
+        /// already on the component before the pass are never replayed.
+        /// </summary>
+        private static void CaptureProseDiagnostics(
+            HandlerExecutionContext context,
+            GhJsonComponent component,
+            int warningCount,
+            int errorCount)
+        {
+            if (component.Warnings != null)
+            {
+                for (var i = warningCount; i < component.Warnings.Count; i++)
+                {
+                    context.Report(GhJsonDiagnosticSeverity.Warning, "handler.warning", component.Warnings[i]);
+                }
+            }
+
+            if (component.Errors != null)
+            {
+                for (var i = errorCount; i < component.Errors.Count; i++)
+                {
+                    context.Report(GhJsonDiagnosticSeverity.Error, "handler.error", component.Errors[i]);
                 }
             }
         }

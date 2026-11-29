@@ -83,10 +83,20 @@ namespace GhJSON.Core.SchemaModels
         public List<string>? Tags { get; set; }
 
         /// <summary>
-        /// Gets or sets list of required plugin dependencies.
+        /// Gets or sets list of required plugin dependencies. Entries are the
+        /// Grasshopper library names (<c>GH_AssemblyInfo.Name</c>) that serve
+        /// the document's components; core libraries are excluded.
         /// </summary>
         [JsonProperty("dependencies", NullValueHandling = NullValueHandling.Ignore)]
         public List<string>? Dependencies { get; set; }
+
+        /// <summary>
+        /// Gets or sets component types whose owning library could not be
+        /// resolved at capture time. The document still needs a plugin to
+        /// provide them, but the producing environment could not name it.
+        /// </summary>
+        [JsonProperty("unresolvedDependencies", NullValueHandling = NullValueHandling.Ignore)]
+        public List<GhJsonUnresolvedDependency>? UnresolvedDependencies { get; set; }
 
         /// <summary>
         /// Gets or sets total number of components in the document.

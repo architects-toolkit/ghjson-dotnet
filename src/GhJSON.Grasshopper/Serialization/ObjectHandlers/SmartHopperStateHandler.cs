@@ -31,10 +31,10 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
     /// serializes <c>selectedProviderName</c>.
     /// For <c>ISelectingComponent</c> instances, stores <c>selectedObjects</c> as
     /// instance GUIDs during handler serialization; these are post-processed to
-    /// numeric component IDs by <see cref="GetOperations.CanvasReader"/>.
+    /// numeric component IDs through <see cref="IDocumentLinkHandler"/>.
     /// Uses reflection to avoid a hard dependency on SmartHopper assemblies.
     /// </summary>
-    internal sealed class SmartHopperStateHandler : IObjectHandler
+    internal sealed class SmartHopperStateHandler : IObjectHandler, IDocumentLinkHandler
     {
         /// <inheritdoc/>
         public int Priority => 100;
@@ -154,13 +154,15 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
 
         /// <summary>
         /// Late post-placement resolution for <c>selectedObjects</c> IDs.
-        /// Called by <see cref="PutOperations.CanvasPlacer"/> after all components
-        /// have been placed and the <paramref name="idToObject"/> mapping is complete.
+        /// Called through <see cref="ObjectHandlerOrchestrator.ApplyDocumentLinks"/>
+        /// after all components have been placed and the
+        /// <paramref name="idToObject"/> mapping is complete.
         /// </summary>
-        internal static void ApplySelectedObjects(
+        /// <inheritdoc cref="IDocumentLinkHandler.ApplyDocumentLinks"/>
+        public void ApplyDocumentLinks(
             GhJsonComponent component,
             IGH_DocumentObject obj,
-            Dictionary<int, IGH_DocumentObject> idToObject)
+            IReadOnlyDictionary<int, IGH_DocumentObject> idToObject)
         {
             if (SelectedObjectsProperty == null ||
                 component.ComponentState?.Extensions == null ||
@@ -200,46 +202,44 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
 
         /// <summary>
         /// Post-processes <c>selectedObjects</c> GUID strings to numeric IDs
-        /// after all component IDs have been assigned.
-        /// Called by <see cref="GetOperations.CanvasReader"/>.
+        /// after all component IDs have been assigned. Called through
+        /// <see cref="ObjectHandlerOrchestrator.ConvertDocumentLinkGuids"/>.
         /// </summary>
-        internal static void PostProcessSelectedObjectsToIds(
-            List<GhJsonComponent> components,
-            Dictionary<Guid, int> guidToId)
+        /// <inheritdoc cref="IDocumentLinkHandler.ConvertLinkGuidsToIds"/>
+        public void ConvertLinkGuidsToIds(
+            GhJsonComponent component,
+            IReadOnlyDictionary<Guid, int> guidToId)
         {
-            foreach (var component in components)
+            if (component.ComponentState?.Extensions == null ||
+                !component.ComponentState.Extensions.TryGetValue("smarthopper.state", out var extData) ||
+                extData is not Dictionary<string, object> data ||
+                !data.TryGetValue("selectedObjects", out var guidsValue))
             {
-                if (component.ComponentState?.Extensions == null ||
-                    !component.ComponentState.Extensions.TryGetValue("smarthopper.state", out var extData) ||
-                    extData is not Dictionary<string, object> data ||
-                    !data.TryGetValue("selectedObjects", out var guidsValue))
-                {
-                    continue;
-                }
+                return;
+            }
 
-                var guidList = guidsValue as List<string>;
-                if (guidList == null || guidList.Count == 0)
-                {
-                    continue;
-                }
+            var guidList = guidsValue as List<string>;
+            if (guidList == null || guidList.Count == 0)
+            {
+                return;
+            }
 
-                var ids = new List<int>();
-                foreach (var guidStr in guidList)
+            var ids = new List<int>();
+            foreach (var guidStr in guidList)
+            {
+                if (Guid.TryParse(guidStr, out var guid) && guidToId.TryGetValue(guid, out var id))
                 {
-                    if (Guid.TryParse(guidStr, out var guid) && guidToId.TryGetValue(guid, out var id))
-                    {
-                        ids.Add(id);
-                    }
+                    ids.Add(id);
                 }
+            }
 
-                if (ids.Count > 0)
-                {
-                    data["selectedObjects"] = ids;
-                }
-                else
-                {
-                    data.Remove("selectedObjects");
-                }
+            if (ids.Count > 0)
+            {
+                data["selectedObjects"] = ids;
+            }
+            else
+            {
+                data.Remove("selectedObjects");
             }
         }
 

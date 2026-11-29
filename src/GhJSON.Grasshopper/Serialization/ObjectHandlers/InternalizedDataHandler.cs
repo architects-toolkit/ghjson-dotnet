@@ -22,6 +22,7 @@ using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using GhJSON.Core.SchemaModels;
+using GhJSON.Grasshopper.Diagnostics;
 using GhJSON.Grasshopper.Shared;
 using Grasshopper.Kernel;
 using Grasshopper.Kernel.Data;
@@ -94,12 +95,16 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
                 Debug.WriteLine($"[InternalizedDataHandler.Serialize] Object is IGH_Param, DataType: {param.DataType}");
 #endif
 
-                // List is guaranteed to exist by orchestrator - find or create settings for this param
+                // List is guaranteed to exist by orchestrator - find or create settings for
+                // this param. The key is the same one IOIdentificationHandler emits
+                // (param_{guid} fallback for unnamed params) or the lookup misses and
+                // produces a duplicated settings entry.
                 var outputSettings = component.OutputSettings!;
-                var settings = outputSettings.FirstOrDefault(s => s.ParameterName == param.Name);
+                var settingsKey = IOIdentificationHandler.ParameterSettingsName(param);
+                var settings = outputSettings.FirstOrDefault(s => s.ParameterName == settingsKey);
                 if (settings == null)
                 {
-                    settings = new GhJsonParameterSettings { ParameterName = param.Name };
+                    settings = new GhJsonParameterSettings { ParameterName = settingsKey };
                     outputSettings.Add(settings);
                 }
 
@@ -128,9 +133,18 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
             Debug.WriteLine($"[InternalizedDataHandler.Deserialize] Deserializing internalized data for: {obj?.Name}");
 #endif
 
-            if (obj is IGH_Component comp)
+            if (obj is IGH_Component)
             {
-                DeserializeInternalizedData(component.InputSettings, comp.Params.Input);
+                // Settings bind through the shared ParameterBinding seam: variable
+                // parameter sides pair positionally after maintenance, ordinary
+                // sides bind by unique exact name.
+                foreach (var side in new[] { GH_ParameterSide.Input, GH_ParameterSide.Output })
+                {
+                    foreach (var (paramSettings, param) in HandlerExecutionContext.BindParameters(component, obj, side))
+                    {
+                        DeserializeParamData(paramSettings, param, component);
+                    }
+                }
             }
             else if (obj is IGH_Param param)
             {
@@ -140,10 +154,10 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
                 }
                 else
                 {
-                    var settings = component.OutputSettings?.FirstOrDefault(s => s.ParameterName == param.Name);
-                    if (settings != null)
+                    var pairs = ParameterBinding.Bind(component.OutputSettings, new[] { param }, ordered: false);
+                    foreach (var (paramSettings, boundParam) in pairs)
                     {
-                        DeserializeParamData(settings, param);
+                        DeserializeParamData(paramSettings, boundParam, component);
                     }
                 }
             }
@@ -206,12 +220,20 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
             {
                 foreach (var item in OrderItemsByIndex(pathEntry.Value))
                 {
-                    var value = DataTypeRegistry.Deserialize(item.Value);
-                    items.Add(value switch
+                    var decoded = GhJsonValueCodec.Decode(item.Value);
+                    items.Add(decoded.Kind switch
                     {
-                        null => item.Value,
-                        string s => s,
-                        _ => Convert.ToString(value, CultureInfo.InvariantCulture) ?? item.Value,
+                        // Explicit nulls and declared losses become empty lines so
+                        // the panel's line positions stay aligned with the tree.
+                        GhJsonValueKind.Null or GhJsonValueKind.DeclaredLoss => string.Empty,
+                        GhJsonValueKind.Value => decoded.Value switch
+                        {
+                            null => item.Value,
+                            string s => s,
+                            _ => Convert.ToString(decoded.Value, CultureInfo.InvariantCulture) ?? item.Value,
+                        },
+                        // Invalid tokens keep their raw text rather than guessing.
+                        _ => item.Value,
                     });
                 }
             }
@@ -269,38 +291,6 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
             }
         }
 
-        private static void DeserializeInternalizedData(
-            List<GhJsonParameterSettings>? settings,
-            IList<IGH_Param> parameters)
-        {
-            if (settings == null || parameters == null)
-            {
-                return;
-            }
-
-            foreach (var paramSettings in settings)
-            {
-                var param = FindParameter(parameters, paramSettings.ParameterName);
-                if (param != null)
-                {
-                    DeserializeParamData(paramSettings, param);
-                }
-            }
-        }
-
-        private static IGH_Param? FindParameter(IList<IGH_Param> parameters, string name)
-        {
-            foreach (var param in parameters)
-            {
-                if (param.Name == name)
-                {
-                    return param;
-                }
-            }
-
-            return null;
-        }
-
         /// <summary>
         /// Applies the persistent (internalized) data declared by <paramref name="settings"/>
         /// to a parameter on the live canvas. Executes on the Rhino UI thread. Callers are
@@ -309,18 +299,67 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
         /// </summary>
         /// <param name="param">The live parameter to mutate.</param>
         /// <param name="settings">The parameter settings; only <see cref="GhJsonParameterSettings.InternalizedData"/> is applied.</param>
+        /// <param name="diagnostics">Optional collection that receives the typed diagnostics produced while decoding.</param>
         /// <returns><c>true</c> if the persistent data was replaced; <c>false</c> otherwise.</returns>
-        internal static bool ApplyParamData(IGH_Param param, GhJsonParameterSettings settings)
+        internal static bool ApplyParamData(
+            IGH_Param param,
+            GhJsonParameterSettings settings,
+            ICollection<GhJsonOperationDiagnostic>? diagnostics = null)
         {
             var applied = false;
             UiThreadDispatcher.RunAndWait(() =>
             {
-                applied = DeserializeParamData(settings, param);
+                var ambient = HandlerExecutionContext.Current;
+                var diagnosticStart = ambient?.Diagnostics.Count ?? 0;
+                HandlerExecutionContext? owned = null;
+                if (ambient == null)
+                {
+                    owned = HandlerExecutionContext.Begin(null, null);
+                }
+
+                try
+                {
+                    applied = DeserializeParamData(settings, param, null);
+                }
+                finally
+                {
+                    owned?.Dispose();
+                }
+
+                if (diagnostics != null)
+                {
+                    var source = ambient ?? owned;
+                    if (source != null)
+                    {
+                        for (var i = diagnosticStart; i < source.Diagnostics.Count; i++)
+                        {
+                            diagnostics.Add(source.Diagnostics[i]);
+                        }
+                    }
+                }
             });
             return applied;
         }
 
-        internal static bool DeserializeParamData(GhJsonParameterSettings settings, IGH_Param param)
+        /// <summary>
+        /// Rebuilds a parameter's persistent data tree from the serialized
+        /// <see cref="GhJsonParameterSettings.InternalizedData"/> map. Every slot
+        /// decodes through <see cref="GhJsonValueCodec"/> and is placed at its
+        /// declared item index via <c>GH_Structure.Insert</c>, so explicit
+        /// <c>null:</c> markers, declared losses, sparse indexes, and failed
+        /// conversions all preserve position instead of shifting data. The whole
+        /// replacement structure is built before <c>SetPersistentData</c> runs:
+        /// when any slot is malformed or cannot be appended, the import fails
+        /// with a location diagnostic and the parameter keeps its previous data.
+        /// </summary>
+        /// <param name="settings">The parameter settings carrying the data tree.</param>
+        /// <param name="param">The live parameter to mutate.</param>
+        /// <param name="component">The owning component for diagnostic attribution, when known.</param>
+        /// <returns><c>true</c> when the persistent data was replaced.</returns>
+        internal static bool DeserializeParamData(
+            GhJsonParameterSettings settings,
+            IGH_Param param,
+            GhJsonComponent? component = null)
         {
             if (settings?.InternalizedData == null || settings.InternalizedData.Count == 0 || param == null)
             {
@@ -335,41 +374,115 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
 
             var gooType = persistentParamBaseType.GetGenericArguments()[0];
             var structureType = typeof(GH_Structure<>).MakeGenericType(gooType);
-            var structure = Activator.CreateInstance(structureType);
-            if (structure == null)
-            {
-                return false;
-            }
 
-            var appendMethod = structureType.GetMethod("Append", new[] { gooType, typeof(GH_Path) });
-            if (appendMethod == null)
-            {
-                return false;
-            }
-
-            foreach (var pathEntry in settings.InternalizedData)
-            {
-                var path = ParsePath(pathEntry.Key);
-                foreach (var item in OrderItemsByIndex(pathEntry.Value))
-                {
-                    var deserialized = DataTypeRegistry.Deserialize(item.Value);
-                    var goo = GooFactory.Create(gooType, deserialized);
-                    appendMethod.Invoke(structure, new object?[] { goo, path });
-                }
-            }
-
+            var insertMethod = structureType.GetMethod("Insert", new[] { gooType, typeof(GH_Path), typeof(int) });
             var setPersistentDataMethod = param.GetType().GetMethod(
                 "SetPersistentData",
                 BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
                 null,
                 new[] { structureType },
                 null);
-            if (setPersistentDataMethod == null)
+            if (insertMethod == null || setPersistentDataMethod == null)
             {
                 return false;
             }
 
-            setPersistentDataMethod.Invoke(param, new[] { structure });
+            var structure = Activator.CreateInstance(structureType);
+            if (structure == null)
+            {
+                return false;
+            }
+
+            var failures = new List<string>();
+            foreach (var pathEntry in settings.InternalizedData
+                         .OrderBy(kv => ParsePathIndices(kv.Key), IndexSequenceComparer.Instance))
+            {
+                var path = ParsePath(pathEntry.Key);
+                foreach (var item in OrderItemsByIndex(pathEntry.Value))
+                {
+                    var index = ExtractItemIndex(item.Key);
+                    if (index == int.MaxValue || index < 0)
+                    {
+                        failures.Add($"'{item.Key}' does not declare a valid item index.");
+                        continue;
+                    }
+
+                    var decoded = GhJsonValueCodec.Decode(item.Value);
+                    object? goo = null;
+                    var placeable = true;
+                    switch (decoded.Kind)
+                    {
+                        case GhJsonValueKind.Null:
+                            // Explicit null slot: a real null keeps the index.
+                            break;
+                        case GhJsonValueKind.DeclaredLoss:
+                            HandlerExecutionContext.Report(
+                                component,
+                                GhJsonDiagnosticSeverity.Warning,
+                                "data.declared-loss",
+                                $"Parameter '{param.Name}' item '{item.Key}' declared a lost value ({decoded.Detail}); restored as an empty slot.");
+                            break;
+                        case GhJsonValueKind.Invalid:
+                            failures.Add($"'{item.Key}': {decoded.Detail}");
+                            placeable = false;
+                            break;
+                        case GhJsonValueKind.Value:
+                            goo = GooFactory.Create(gooType, decoded.Value);
+                            if (goo == null)
+                            {
+                                var detail = decoded.Value is Guid
+                                    ? $"referenced object '{decoded.Value}' is session-local and was not restored"
+                                    : $"value '{item.Value}' could not be converted to {gooType.Name}";
+                                HandlerExecutionContext.Report(
+                                    component,
+                                    GhJsonDiagnosticSeverity.Warning,
+                                    "data.value-unconvertible",
+                                    $"Parameter '{param.Name}' item '{item.Key}': {detail}; restored as an empty slot.");
+                            }
+
+                            break;
+                    }
+
+                    if (!placeable)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        insertMethod.Invoke(structure, new object?[] { goo, path, index });
+                    }
+                    catch (Exception ex)
+                    {
+                        failures.Add($"'{item.Key}': could not be placed at index {index} ({ex.Message}).");
+                    }
+                }
+            }
+
+            if (failures.Count > 0)
+            {
+                HandlerExecutionContext.Report(
+                    component,
+                    GhJsonDiagnosticSeverity.Error,
+                    "data.import-failed",
+                    $"Parameter '{param.Name}' internalized data was not applied: {string.Join(" ", failures)}");
+                return false;
+            }
+
+            try
+            {
+                setPersistentDataMethod.Invoke(param, new object?[] { structure });
+            }
+            catch (Exception ex)
+            {
+                HandlerExecutionContext.Report(
+                    component,
+                    GhJsonDiagnosticSeverity.Error,
+                    "data.import-failed",
+                    $"Parameter '{param.Name}' internalized data could not be applied: {ex.Message}");
+                return false;
+            }
+
             return true;
         }
 
@@ -577,35 +690,49 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
 
                 for (var i = 0; i < branch.Count; i++)
                 {
+                    var itemKey = $"{pathKey}({i})";
                     var goo = branch[i] as IGH_Goo;
+
                     if (goo == null)
                     {
+                        // Explicit null item: preserves the index instead of
+                        // silently shifting the remaining items.
+                        branchData[itemKey] = "null:";
                         continue;
                     }
 
-                    var itemKey = $"{pathKey}({i})";
-                    var scriptVar = goo.ScriptVariable();
-                    var serialized = DataTypeRegistry.Serialize(scriptVar);
+                    // Referenced Rhino geometry is checked before ScriptVariable:
+                    // such goos may still expose a script value, but the slot is
+                    // fed by a live document object whose identity cannot be
+                    // re-resolved, so the loss is declared up front. The
+                    // session-local reference id is deliberately not emitted.
+                    if (goo is IGH_GeometricGoo geometricGoo && geometricGoo.IsReferencedGeometry)
+                    {
+                        branchData[itemKey] = $"unhandled:{goo.GetType().FullName}:Referenced Rhino geometry";
+                        continue;
+                    }
 
+                    var scriptVar = goo.ScriptVariable();
+                    if (scriptVar == null)
+                    {
+                        // A live goo with no script value is a declared loss of
+                        // the goo's own CLR type, not an empty slot.
+                        branchData[itemKey] = $"unhandled:{goo.GetType().FullName}";
+                        continue;
+                    }
+
+                    var serialized = DataTypeRegistry.Serialize(scriptVar);
                     if (!string.IsNullOrEmpty(serialized))
                     {
-                        // Skip empty text values (e.g., "text:" with no content)
-                        if (serialized.StartsWith("text:", StringComparison.OrdinalIgnoreCase) &&
-                            serialized.Length == "text:".Length)
-                        {
-                            continue;
-                        }
-
                         branchData[itemKey] = serialized;
                     }
                     else
                     {
-                        // Fallback to string representation
-                        var fallback = $"text:{goo}";
-                        if (fallback.Length > "text:".Length)
-                        {
-                            branchData[itemKey] = fallback;
-                        }
+                        // Declared-loss marker: record the CLR type (plus a short
+                        // summary when the value offers a useful one) instead of a
+                        // text: cast that would restore as a string and poison the
+                        // parameter.
+                        branchData[itemKey] = $"unhandled:{scriptVar.GetType().FullName}{SummarySuffix(scriptVar)}";
                     }
                 }
 
@@ -616,6 +743,41 @@ namespace GhJSON.Grasshopper.Serialization.ObjectHandlers
             }
 
             return dataTree;
+        }
+
+        /// <summary>
+        /// Builds the optional summary segment of an <c>unhandled:</c> item:
+        /// a single-line, separator-free, length-capped <see cref="object.ToString"/>
+        /// when it carries more information than the bare type name.
+        /// </summary>
+        private static string SummarySuffix(object value)
+        {
+            try
+            {
+                var text = value.ToString();
+                if (string.IsNullOrWhiteSpace(text) || text == value.GetType().FullName)
+                {
+                    return string.Empty;
+                }
+
+                var builder = new System.Text.StringBuilder(text.Length);
+                foreach (var c in text)
+                {
+                    builder.Append(c == ':' || c == ';' || char.IsControl(c) ? ' ' : c);
+                }
+
+                var clean = builder.ToString().Trim();
+                if (clean.Length > 120)
+                {
+                    clean = clean.Substring(0, 120);
+                }
+
+                return clean.Length > 0 ? $":{clean}" : string.Empty;
+            }
+            catch
+            {
+                return string.Empty;
+            }
         }
     }
 }

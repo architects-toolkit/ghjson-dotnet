@@ -18,7 +18,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using GhJSON.Core.NameResolution;
 using GhJSON.Core.SchemaModels;
 using Grasshopper.Kernel;
 
@@ -117,41 +116,11 @@ namespace GhJSON.Grasshopper.ConnectionOperations
         }
 
         /// <summary>
-        /// Finds a parameter by name/nickname first, then by index.
-        /// This matches the priority used by GhJSON connection placement.
-        /// </summary>
-        /// <param name="parameters">The list of parameters to search.</param>
-        /// <param name="paramName">The optional nickname or name to match.</param>
-        /// <param name="paramIndex">The optional zero-based parameter index.</param>
-        /// <returns>The matching parameter, or null if not found.</returns>
-        public static IGH_Param? FindParamByIndexNameOrNickName(IList<IGH_Param> parameters, string? paramName, int? paramIndex)
-        {
-            if (parameters == null)
-            {
-                return null;
-            }
-
-            if (!string.IsNullOrWhiteSpace(paramName))
-            {
-                var namedMatch = FindParamByNickNameOrName(parameters, paramName);
-                if (namedMatch != null)
-                {
-                    return namedMatch;
-                }
-            }
-
-            if (paramIndex.HasValue && paramIndex.Value >= 0 && paramIndex.Value < parameters.Count)
-            {
-                return parameters[paramIndex.Value];
-            }
-
-            return null;
-        }
-
-        /// <summary>
         /// Resolves a connection endpoint to its concrete parameter on an object:
-        /// floating parameters resolve to themselves; components resolve by index,
-        /// then name/nickname, then the fuzzy name resolver.
+        /// floating parameters resolve to themselves; components resolve by an
+        /// explicit index (authoritative), a unique exact name/nickname match, or
+        /// fail with a typed reason. When both index and name are supplied they
+        /// must agree — a conflict is reported rather than silently picking a side.
         /// </summary>
         /// <param name="obj">The document object owning the parameter.</param>
         /// <param name="endpoint">The connection endpoint carrying index and/or name.</param>
@@ -168,6 +137,12 @@ namespace GhJSON.Grasshopper.ConnectionOperations
         /// <see cref="EndpointResolution"/> whose <see cref="EndpointResolution.Error"/>
         /// names why the endpoint could not be resolved, so callers that require an
         /// unambiguous port can reject the plan instead of silently skipping a wire.
+        /// Index is authoritative: an explicit <see cref="GhJsonConnectionEndpoint.ParamIndex"/>
+        /// selects the parameter at that position after parameter maintenance, and a
+        /// simultaneously supplied name must match that parameter's name or nickname —
+        /// a mismatch is a conflict, not a fallback. Name-only endpoints resolve
+        /// exclusively through unique exact name/nickname matches; there is no
+        /// positional or fuzzy fallback.
         /// </summary>
         /// <param name="obj">The document object owning the parameter.</param>
         /// <param name="endpoint">The connection endpoint carrying index and/or name.</param>
@@ -193,35 +168,65 @@ namespace GhJSON.Grasshopper.ConnectionOperations
                     $"Component '{comp.Name}' exposes no {(input ? "input" : "output")} parameters.");
             }
 
-            var matched = FindParamByIndexNameOrNickName(parameters, endpoint.ParamName, endpoint.ParamIndex);
-            if (matched != null)
+            var hasIndex = endpoint.ParamIndex.HasValue;
+            var hasName = !string.IsNullOrWhiteSpace(endpoint.ParamName);
+
+            if (hasIndex)
             {
-                return EndpointResolution.OfResolved(matched);
+                var index = endpoint.ParamIndex!.Value;
+                if (index < 0 || index >= parameters.Count)
+                {
+                    return EndpointResolution.OfUnresolved(
+                        $"Component '{comp.Name}' has no {(input ? "input" : "output")} parameter at index {index} ({parameters.Count} available).");
+                }
+
+                var byIndex = parameters[index];
+                if (hasName && !EndpointNameMatches(byIndex, endpoint.ParamName!))
+                {
+                    return EndpointResolution.OfUnresolved(
+                        $"Connection endpoint conflict on '{comp.Name}': index {index} is '{byIndex.NickName}' " +
+                        $"but the supplied name '{endpoint.ParamName}' does not match it " +
+                        $"(available: {string.Join(", ", parameters.Select(p => p.NickName))}).");
+                }
+
+                return EndpointResolution.OfResolved(byIndex);
             }
 
-            if (!string.IsNullOrEmpty(endpoint.ParamName))
+            if (hasName)
             {
-                var resolved = ParameterNameResolver.Resolve(endpoint.ParamName, parameters.Select(p => p.Name));
-                if (resolved != null)
+                var matches = parameters
+                    .Where(p => EndpointNameMatches(p, endpoint.ParamName!))
+                    .ToList();
+
+                if (matches.Count == 1)
                 {
-                    var fuzzy = parameters.FirstOrDefault(p =>
-                        p.Name.Equals(resolved, StringComparison.OrdinalIgnoreCase));
-                    if (fuzzy != null)
-                    {
-                        return EndpointResolution.OfResolved(fuzzy);
-                    }
+                    return EndpointResolution.OfResolved(matches[0]);
+                }
+
+                if (matches.Count > 1)
+                {
+                    return EndpointResolution.OfUnresolved(
+                        $"Component '{comp.Name}' {(input ? "input" : "output")} parameter name '{endpoint.ParamName}' " +
+                        $"is ambiguous ({matches.Count} matches: {string.Join(", ", matches.Select(p => p.NickName))}).");
                 }
 
                 return EndpointResolution.OfUnresolved(
-                    $"Component '{comp.Name}' has no {(input ? "input" : "output")} parameter matching '{endpoint.ParamName}'" +
-                    (endpoint.ParamIndex.HasValue ? $" or index {endpoint.ParamIndex.Value}" : string.Empty) +
-                    $" (available: {string.Join(", ", parameters.Select(p => p.NickName))}).");
+                    $"Component '{comp.Name}' has no {(input ? "input" : "output")} parameter matching '{endpoint.ParamName}' " +
+                    $"(available: {string.Join(", ", parameters.Select(p => p.NickName))}).");
             }
 
             return EndpointResolution.OfUnresolved(
-                endpoint.ParamIndex.HasValue
-                    ? $"Component '{comp.Name}' has no {(input ? "input" : "output")} parameter at index {endpoint.ParamIndex.Value} ({parameters.Count} available)."
-                    : $"Component '{comp.Name}' has no identifiable {(input ? "input" : "output")} parameter.");
+                $"Component '{comp.Name}' has no identifiable {(input ? "input" : "output")} parameter.");
+        }
+
+        /// <summary>
+        /// Checks whether a live parameter answers to a serialized endpoint name:
+        /// exact match against nickname or name, case-insensitive.
+        /// </summary>
+        private static bool EndpointNameMatches(IGH_Param param, string name)
+        {
+            return string.Equals(param.NickName, name, StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(param.Name, name, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>

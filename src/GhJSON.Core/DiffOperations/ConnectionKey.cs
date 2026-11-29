@@ -16,6 +16,7 @@
  */
 
 using System;
+using System.Collections.Generic;
 using GhJSON.Core.SchemaModels;
 
 namespace GhJSON.Core.DiffOperations
@@ -24,8 +25,11 @@ namespace GhJSON.Core.DiffOperations
     /// Stable identity key for a connection.
     /// </summary>
     /// <remarks>
-    /// Identity is the full <c>(from, to)</c> endpoint pair. Endpoint identity prefers
-    /// <c>paramName</c> when present and falls back to <c>paramIndex</c>.
+    /// Identity is the full <c>(from, to)</c> endpoint pair, with each endpoint
+    /// resolved through <see cref="EndpointResolver"/> per specification §4.4:
+    /// <c>paramIndex</c> is authoritative, name-only endpoints resolve against the
+    /// referenced component's parameter list, and endpoints that disagree or are
+    /// ambiguous never equal a resolved one.
     /// </remarks>
     internal readonly struct ConnectionKey : IEquatable<ConnectionKey>
     {
@@ -45,28 +49,15 @@ namespace GhJSON.Core.DiffOperations
             this.ToParam = toParam;
         }
 
-        public static ConnectionKey From(GhJsonConnection connection)
+        public static ConnectionKey From(
+            GhJsonConnection connection,
+            IReadOnlyDictionary<int, GhJsonComponent>? componentsById = null)
         {
             return new ConnectionKey(
                 connection.From.Id,
-                Param(connection.From.ParamName, connection.From.ParamIndex),
+                EndpointResolver.Resolve(connection.From, isSource: true, componentsById).Key,
                 connection.To.Id,
-                Param(connection.To.ParamName, connection.To.ParamIndex));
-        }
-
-        private static string Param(string? name, int? index)
-        {
-            if (!string.IsNullOrEmpty(name))
-            {
-                return "n:" + name;
-            }
-
-            if (index.HasValue)
-            {
-                return "i:" + index.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            }
-
-            return "_";
+                EndpointResolver.Resolve(connection.To, isSource: false, componentsById).Key);
         }
 
         public bool Equals(ConnectionKey other)

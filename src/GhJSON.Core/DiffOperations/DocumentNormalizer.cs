@@ -92,17 +92,21 @@ namespace GhJSON.Core.DiffOperations
                 }
             }
 
-            // Connections — order is non-semantic; sort canonically.
+            // Connections — sort canonically for checksums by (from.id, to.id), then by
+            // each endpoint's parameter key: paramIndex when present (numeric first),
+            // otherwise paramName (lexical), matching the GhPatch normalisation rule.
             if (raw["connections"] is JArray connections)
             {
                 var sorted = new JArray(connections
                     .OfType<JObject>()
                     .OrderBy(c => (int?)c["from"]?["id"] ?? 0)
-                    .ThenBy(c => (string?)c["from"]?["paramName"] ?? string.Empty)
-                    .ThenBy(c => (int?)c["from"]?["paramIndex"] ?? -1)
                     .ThenBy(c => (int?)c["to"]?["id"] ?? 0)
-                    .ThenBy(c => (string?)c["to"]?["paramName"] ?? string.Empty)
+                    .ThenBy(c => c["from"]?["paramIndex"] == null ? 1 : 0)
+                    .ThenBy(c => (int?)c["from"]?["paramIndex"] ?? -1)
+                    .ThenBy(c => (string?)c["from"]?["paramName"] ?? string.Empty)
+                    .ThenBy(c => c["to"]?["paramIndex"] == null ? 1 : 0)
                     .ThenBy(c => (int?)c["to"]?["paramIndex"] ?? -1)
+                    .ThenBy(c => (string?)c["to"]?["paramName"] ?? string.Empty)
                     .Cast<JToken>()
                     .ToArray());
                 raw["connections"] = sorted;

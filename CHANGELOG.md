@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-11-30
+
 ### Changed
 - GhPatch `DiffOperations` now implement index-authoritative connection-endpoint identity per specification §4.4: a new `EndpointResolver` resolves every endpoint through the referenced component's positional `inputSettings`/`outputSettings` — explicit `paramIndex` is authoritative (a supplied `paramName` must agree with that parameter's name or nickname, disagreement leaves the endpoint unresolved), and a name-only endpoint must match exactly one parameter by name or nickname (zero/multiple matches are unresolved). `ConnectionKey`/`DocumentDiffer`/`PatchApplier` compare resolved identities so the same wire spelled by index on one side and by name on the other still compares equal; diff-emitted connections gain the canonical `paramIndex` (name kept as a review aid); unresolved endpoints in `connections.add`/`remove` report `MatchNotFound`/`ConnectionNotFound` conflicts instead of matching nothing; result documents emit `connections` ordered by destination endpoint (`to.id`, then `to.paramIndex`) with per-destination wire order preserved (specification §4.6); and `DocumentNormalizer` sorts connections index-first for checksums (§2.2 normalisation)
 - Archive-delta extensions (`karamba.state`, `ironbug.state`): `ParameterData` is now excluded from the captured delta as standard surface — its contents (param counts, identity GUIDs, access/optional/wire-display settings, source wiring) are owned by `inputSettings`/`outputSettings`/`connections` and the variable-param reconcile; this also silences the `InputId`/`OutputId` unprojected-item warnings on capture

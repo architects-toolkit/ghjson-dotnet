@@ -107,9 +107,9 @@ namespace GhJSON.Core.NameResolution
             }
 
             var name = type.Name;
-            if (name.Contains("OBSOLETE", StringComparison.OrdinalIgnoreCase) ||
-                name.Contains("DEPRECATED", StringComparison.OrdinalIgnoreCase) ||
-                name.Contains("LEGACY", StringComparison.OrdinalIgnoreCase))
+            if (name.IndexOf("OBSOLETE", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("DEPRECATED", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("LEGACY", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 return true;
             }

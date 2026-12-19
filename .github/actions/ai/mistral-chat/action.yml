@@ -90,8 +90,9 @@ runs:
         HTTP_STATUS=$(echo "$HTTP_RESPONSE" | tail -n 1)
 
         if [ "$HTTP_STATUS" -eq 200 ]; then
-          # Extract response content
-          CONTENT=$(echo "$HTTP_BODY" | jq -r '.choices[0].message.content // empty')
+          # Extract response content. Newer Mistral responses may split content into
+          # typed blocks; use only top-level text blocks and omit reasoning blocks.
+          CONTENT=$(echo "$HTTP_BODY" | jq -r '.choices[0].message.content as $content | if ($content | type) == "array" then [$content[] | select(type == "object" and .type == "text") | .text // empty] | join("") else ($content // "") end')
           PROMPT_TOKENS=$(echo "$HTTP_BODY" | jq -r '.usage.prompt_tokens // 0')
           COMPLETION_TOKENS=$(echo "$HTTP_BODY" | jq -r '.usage.completion_tokens // 0')
 

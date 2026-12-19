@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - AI-assisted release workflows now parse newer Mistral typed content blocks correctly, using top-level text output and omitting reasoning blocks instead of treating the response array as changelog JSON.
+- Release preparation now preserves a valid release boundary when AI changelog output contains an accidental `## [Unreleased]` heading, instead of producing duplicate headings without a numbered release section.
 
 ## [1.4.0] - 2026-11-30
 
